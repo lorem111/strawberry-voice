@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy Policy — Strawberry: AI Voice Assistant</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0; padding: 48px 20px 80px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #121011; color: #f6eeee; line-height: 1.65;
+    }
+    main { max-width: 760px; margin: 0 auto; }
+    h1 { font-size: 2.2rem; margin: 0 0 8px; color: #fff; }
+    .meta { color: #b8a7a7; margin-bottom: 36px; font-size: 0.95rem; }
+    h2 { font-size: 1.35rem; margin-top: 32px; color: #ff8a80; }
+    h3 { font-size: 1.05rem; margin-top: 20px; color: #fff; }
+    p, li { color: #d9cccc; }
+    ul { padding-left: 22px; }
+    a { color: #ff8a80; }
+    .card {
+      background: #1d1819; border: 1px solid rgba(255,138,128,0.2);
+      border-radius: 14px; padding: 18px 22px; margin: 20px 0;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Privacy Policy</h1>
+    <p class="meta">
+      <strong>App:</strong> Strawberry: AI Voice Assistant (<code>com.lorem.strawberry</code>)<br />
+      <strong>Developer:</strong> Loremi Dev<br />
+      <strong>Last updated:</strong> December 18, 2026
+    </p>
+
+    <h2>1. Introduction</h2>
+    <p>
+      Strawberry: AI Voice Assistant ("Strawberry", "we", "our", or "the app"), developed by Loremi Dev,
+      is a voice and multimodal AI assistant for Android. This Privacy Policy explains what information
+      we collect, how it is used and protected, and how you can delete your account and data.
+    </p>
+
+    <h2>2. Information We Collect</h2>
+    <h3>Account Information (Google Sign-In)</h3>
+    <p>When you sign in with Google, we receive and store basic account profile information:</p>
+    <ul>
+      <li>Email address</li>
+      <li>Display name</li>
+      <li>Profile picture URL (if provided by Google)</li>
+    </ul>
+    <p>This information is used solely to authenticate your account, provision per-user API access tokens, and manage usage quotas.</p>
+
+    <h3>Voice, Text &amp; Photo Inputs</h3>
+    <p>
+      When you speak, type, or attach photos in the app, your inputs are transmitted over encrypted HTTPS
+      connections to third-party AI and speech synthesis providers to generate responses. We do not sell
+      your personal data, and our backend servers do not store or log the content of your conversations,
+      voice recordings, or attached photos.
+    </p>
+
+    <h3>Usage &amp; Reliability Metrics</h3>
+    <p>To prevent abuse and keep the service reliable, our auth backend records limited non-content metadata:</p>
+    <ul>
+      <li>Token and credit usage counters for quota enforcement</li>
+      <li>Basic account timestamps (account creation and last sign-in)</li>
+      <li>Crash and diagnostic information when reported through standard Android/Google Play diagnostics</li>
+    </ul>
+
+    <h2>3. Third-Party Services &amp; Data Processing</h2>
+    <p>Strawberry connects to the following third-party services to deliver core functionality:</p>
+    <ul>
+      <li><strong>Google Sign-In &amp; Android Speech Recognition:</strong> Authentication and speech-to-text (<a href="https://policies.google.com/privacy" target="_blank" rel="noopener">Google Privacy Policy</a>).</li>
+      <li><strong>OpenRouter / AI Model Providers (e.g., Gemini, Claude, GPT):</strong> Processes your text and photo prompts to generate AI replies (<a href="https://openrouter.ai/privacy" target="_blank" rel="noopener">OpenRouter Privacy Policy</a>).</li>
+      <li><strong>Cartesia:</strong> Converts AI reply text into natural streaming speech using short-lived per-user tokens (<a href="https://cartesia.ai/privacy" target="_blank" rel="noopener">Cartesia Privacy Policy</a>).</li>
+    </ul>
+    <p>We do not share your personal information with third parties for advertising or marketing purposes.</p>
+
+    <h2>4. Permissions Used</h2>
+    <ul>
+      <li><strong>Microphone (RECORD_AUDIO):</strong> Captures your voice only when you actively use the assistant or Car Mode.</li>
+      <li><strong>Internet:</strong> Communicates with our authentication server and AI/speech providers.</li>
+      <li><strong>Bluetooth (Car Mode):</strong> Optional hands-free audio routing over car Bluetooth (SCO).</li>
+      <li><strong>Photos / Media:</strong> Accessed only when you explicitly select images to attach to a message.</li>
+    </ul>
+
+    <h2>5. Data Storage &amp; Security</h2>
+    <p>
+      Chat threads, preferences, and attached photo references are stored locally on your Android device
+      and can be deleted at any time inside the app or by clearing app data. All network communications
+      are encrypted in transit using HTTPS/TLS.
+    </p>
+
+    <h2>6. Account &amp; Data Deletion</h2>
+    <div class="card">
+      <p style="margin-top:0;">You can permanently delete your Strawberry account and associated server-side data at any time:</p>
+      <ul style="margin-bottom:0;">
+        <li><strong>In-App:</strong> Open <em>Settings</em> &rarr; <em>Delete Account</em> to immediately revoke your API keys/tokens and remove your account record from our servers.</li>
+        <li><strong>By Email:</strong> Email <a href="mailto:kartnerhans@gmail.com">kartnerhans@gmail.com</a> from your Google account email with subject <em>"Delete Strawberry Account"</em>, and we will delete all server-side account records within 7 days.</li>
+      </ul>
+    </div>
+
+    <h2>7. Children's Privacy</h2>
+    <p>
+      Strawberry is not directed at children under 13 (or the applicable age of digital consent in your jurisdiction).
+      We do not knowingly collect personal information from children. If you believe a child has provided personal
+      information, contact us and we will promptly delete it.
+    </p>
+
+    <h2>8. Open Source</h2>
+    <p>
+      Strawberry's client source code is open source under the MIT License at
+      <a href="https://github.com/lorem111/strawberry-voice" target="_blank" rel="noopener">github.com/lorem111/strawberry-voice</a>.
+    </p>
+
+    <h2>9. Changes &amp; Contact</h2>
+    <p>
+      We may update this Privacy Policy from time to time; updates will be posted on this page with a revised date.
+      For any privacy questions or requests, contact Loremi Dev at
+      <a href="mailto:kartnerhans@gmail.com">kartnerhans@gmail.com</a>.
+    </p>
+  </main>
+</body>
+</html>
