@@ -42,8 +42,18 @@
     </p>
 
     <h2>2. Information We Collect</h2>
-    <h3>Account Information (Google Sign-In)</h3>
-    <p>When you sign in with Google, we receive and store basic account profile information:</p>
+    <h3>Free Guest Mode (No Sign-In Required)</h3>
+    <p>
+      You can use Strawberry immediately without creating an account. In Guest Mode, the app generates a
+      random per-install identifier (UUID) stored locally in encrypted Android Keystore storage and sends it
+      over HTTPS to our authentication server (<code>strawberry-auth.vercel.app</code>) solely to provision a
+      capped, free-tier OpenRouter API key (for the <code>~z-ai/glm-latest:free</code> model and free-tier
+      fallback) and apply anti-abuse rate limiting. No email address, name, or personal identity is collected
+      in Guest Mode, and speech output uses Android's built-in on-device text-to-speech.
+    </p>
+
+    <h3>Optional Account Information (Google Sign-In)</h3>
+    <p>If you choose to sign in with Google to unlock HD streaming voices, additional AI models, and live web search, we receive and store basic account profile information:</p>
     <ul>
       <li>Email address</li>
       <li>Display name</li>
@@ -70,9 +80,9 @@
     <h2>3. Third-Party Services &amp; Data Processing</h2>
     <p>Strawberry connects to the following third-party services to deliver core functionality:</p>
     <ul>
-      <li><strong>Google Sign-In &amp; Android Speech Recognition:</strong> Authentication and speech-to-text (<a href="https://policies.google.com/privacy" target="_blank" rel="noopener">Google Privacy Policy</a>).</li>
-      <li><strong>OpenRouter / AI Model Providers (e.g., Gemini, Claude, GPT):</strong> Processes your text and photo prompts to generate AI replies (<a href="https://openrouter.ai/privacy" target="_blank" rel="noopener">OpenRouter Privacy Policy</a>).</li>
-      <li><strong>Cartesia:</strong> Converts AI reply text into natural streaming speech using short-lived per-user tokens (<a href="https://cartesia.ai/privacy" target="_blank" rel="noopener">Cartesia Privacy Policy</a>).</li>
+      <li><strong>Google Sign-In &amp; Android Speech Services:</strong> Optional authentication, speech-to-text, and on-device Local TTS (<a href="https://policies.google.com/privacy" target="_blank" rel="noopener">Google Privacy Policy</a>).</li>
+      <li><strong>OpenRouter / AI Model Providers (e.g., Z.AI GLM free tier, Gemini, Claude, GPT):</strong> Processes your text and photo prompts to generate AI replies (<a href="https://openrouter.ai/privacy" target="_blank" rel="noopener">OpenRouter Privacy Policy</a>).</li>
+      <li><strong>Cartesia:</strong> Optional HD streaming text-to-speech when signed in, using short-lived per-user tokens (<a href="https://cartesia.ai/privacy" target="_blank" rel="noopener">Cartesia Privacy Policy</a>).</li>
     </ul>
     <p>We do not share your personal information with third parties for advertising or marketing purposes.</p>
 
@@ -95,7 +105,8 @@
     <div class="card">
       <p style="margin-top:0;">You can permanently delete your Strawberry account and associated server-side data at any time:</p>
       <ul style="margin-bottom:0;">
-        <li><strong>In-App:</strong> Open <em>Settings</em> &rarr; <em>Delete Account</em> to immediately revoke your API keys/tokens and remove your account record from our servers.</li>
+        <li><strong>In-App:</strong> Open <em>Settings</em> &rarr; <em>Delete Account</em> to open our deletion form, revoke your API keys/tokens, and sign out on your device.</li>
+        <li><strong>Online Form:</strong> Submit a deletion request directly at <a href="https://strawberry-auth.vercel.app/api/delete-account" target="_blank" rel="noopener">strawberry-auth.vercel.app/api/delete-account</a>.</li>
         <li><strong>By Email:</strong> Email <a href="mailto:kartnerhans@gmail.com">kartnerhans@gmail.com</a> from your Google account email with subject <em>"Delete Strawberry Account"</em>, and we will delete all server-side account records within 7 days.</li>
       </ul>
     </div>
