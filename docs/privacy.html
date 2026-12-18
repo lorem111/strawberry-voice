@@ -38,75 +38,74 @@
     <p>
       Strawberry: AI Voice Assistant ("Strawberry", "we", "our", or "the app"), developed by Loremi Dev,
       is a voice and multimodal AI assistant for Android. This Privacy Policy explains what information
-      we collect, how it is used and protected, and how you can delete your account and data.
+      is collected, how it is used and protected, and how you can delete your account and data.
     </p>
 
     <h2>2. Information We Collect</h2>
     <h3>Free Guest Mode (No Sign-In Required)</h3>
     <p>
       You can use Strawberry immediately without creating an account. In Guest Mode, the app generates a
-      random per-install identifier (UUID) stored locally in encrypted Android Keystore storage and sends it
-      over HTTPS to our authentication server (<code>strawberry-auth.vercel.app</code>) solely to provision a
-      capped, free-tier OpenRouter API key (for the <code>~z-ai/glm-latest:free</code> model and free-tier
-      fallback) and apply anti-abuse rate limiting. No email address, name, or personal identity is collected
-      in Guest Mode, and speech output uses Android's built-in on-device text-to-speech.
+      random per-install identifier stored locally on your device and sends it over HTTPS to our backend
+      service solely to provision free-tier AI access and apply anti-abuse rate limiting. No email address,
+      name, or personal identity is collected in Guest Mode, and speech output uses your device's built-in
+      text-to-speech.
     </p>
 
     <h3>Optional Account Information (Google Sign-In)</h3>
-    <p>If you choose to sign in with Google to unlock HD streaming voices, additional AI models, and live web search, we receive and store basic account profile information:</p>
+    <p>If you choose to sign in with Google to unlock additional features, voices, and models, we receive and store basic account profile information:</p>
     <ul>
       <li>Email address</li>
       <li>Display name</li>
       <li>Profile picture URL (if provided by Google)</li>
     </ul>
-    <p>This information is used solely to authenticate your account, provision per-user API access tokens, and manage usage quotas.</p>
+    <p>This information is used solely to authenticate your account, provision per-user access credentials, and manage fair-use quotas.</p>
 
     <h3>Voice, Text &amp; Photo Inputs</h3>
     <p>
       When you speak, type, or attach photos in the app, your inputs are transmitted over encrypted HTTPS
-      connections to third-party AI and speech synthesis providers to generate responses. We do not sell
+      connections to third-party AI and speech service providers to generate responses. We do not sell
       your personal data, and our backend servers do not store or log the content of your conversations,
       voice recordings, or attached photos.
     </p>
 
     <h3>Usage &amp; Reliability Metrics</h3>
-    <p>To prevent abuse and keep the service reliable, our auth backend records limited non-content metadata:</p>
+    <p>To prevent abuse and keep the service reliable, our backend records limited non-content metadata:</p>
     <ul>
-      <li>Token and credit usage counters for quota enforcement</li>
+      <li>Aggregate usage counters for fair-use quota enforcement</li>
       <li>Basic account timestamps (account creation and last sign-in)</li>
       <li>Crash and diagnostic information when reported through standard Android/Google Play diagnostics</li>
     </ul>
 
     <h2>3. Third-Party Services &amp; Data Processing</h2>
-    <p>Strawberry connects to the following third-party services to deliver core functionality:</p>
+    <p>Strawberry connects to third-party services to deliver core functionality:</p>
     <ul>
-      <li><strong>Google Sign-In &amp; Android Speech Services:</strong> Optional authentication, speech-to-text, and on-device Local TTS (<a href="https://policies.google.com/privacy" target="_blank" rel="noopener">Google Privacy Policy</a>).</li>
-      <li><strong>OpenRouter / AI Model Providers (e.g., Z.AI GLM free tier, Gemini, Claude, GPT):</strong> Processes your text and photo prompts to generate AI replies (<a href="https://openrouter.ai/privacy" target="_blank" rel="noopener">OpenRouter Privacy Policy</a>).</li>
-      <li><strong>Cartesia:</strong> Optional HD streaming text-to-speech when signed in, using short-lived per-user tokens (<a href="https://cartesia.ai/privacy" target="_blank" rel="noopener">Cartesia Privacy Policy</a>).</li>
+      <li><strong>Google Sign-In &amp; Android Speech Services:</strong> Optional authentication, speech-to-text, and on-device text-to-speech (<a href="https://policies.google.com/privacy" target="_blank" rel="noopener">Google Privacy Policy</a>).</li>
+      <li><strong>AI Model Providers:</strong> Process your text and photo prompts over HTTPS to generate AI replies.</li>
+      <li><strong>Streaming Voice Providers:</strong> Optional natural voice synthesis when signed in, using short-lived access tokens.</li>
     </ul>
     <p>We do not share your personal information with third parties for advertising or marketing purposes.</p>
 
     <h2>4. Permissions Used</h2>
     <ul>
       <li><strong>Microphone (RECORD_AUDIO):</strong> Captures your voice only when you actively use the assistant or Car Mode.</li>
-      <li><strong>Internet:</strong> Communicates with our authentication server and AI/speech providers.</li>
-      <li><strong>Bluetooth (Car Mode):</strong> Optional hands-free audio routing over car Bluetooth (SCO).</li>
+      <li><strong>Internet &amp; Network State:</strong> Communicates with our backend and AI/speech providers and detects offline status.</li>
+      <li><strong>Bluetooth (Car Mode):</strong> Optional hands-free audio routing over car Bluetooth.</li>
       <li><strong>Photos / Media:</strong> Accessed only when you explicitly select images to attach to a message.</li>
+      <li><strong>Foreground Service &amp; Notifications:</strong> Keeps active hands-free voice sessions running reliably.</li>
     </ul>
 
     <h2>5. Data Storage &amp; Security</h2>
     <p>
       Chat threads, preferences, and attached photo references are stored locally on your Android device
-      and can be deleted at any time inside the app or by clearing app data. All network communications
-      are encrypted in transit using HTTPS/TLS.
+      and can be deleted at any time inside the app or by clearing app data. Access credentials are stored
+      in encrypted Android Keystore storage, and all network communications are encrypted in transit using HTTPS/TLS.
     </p>
 
     <h2>6. Account &amp; Data Deletion</h2>
     <div class="card">
       <p style="margin-top:0;">You can permanently delete your Strawberry account and associated server-side data at any time:</p>
       <ul style="margin-bottom:0;">
-        <li><strong>In-App:</strong> Open <em>Settings</em> &rarr; <em>Delete Account</em> to open our deletion form, revoke your API keys/tokens, and sign out on your device.</li>
-        <li><strong>Online Form:</strong> Submit a deletion request directly at <a href="https://strawberry-auth.vercel.app/api/delete-account" target="_blank" rel="noopener">strawberry-auth.vercel.app/api/delete-account</a>.</li>
+        <li><strong>In-App:</strong> Open <em>Settings</em> &rarr; <em>Delete Account</em> to revoke your access credentials and request removal of your account record from our servers.</li>
         <li><strong>By Email:</strong> Email <a href="mailto:kartnerhans@gmail.com">kartnerhans@gmail.com</a> from your Google account email with subject <em>"Delete Strawberry Account"</em>, and we will delete all server-side account records within 7 days.</li>
       </ul>
     </div>
@@ -118,13 +117,7 @@
       information, contact us and we will promptly delete it.
     </p>
 
-    <h2>8. Open Source</h2>
-    <p>
-      Strawberry's client source code is open source under the MIT License at
-      <a href="https://github.com/lorem111/strawberry-voice" target="_blank" rel="noopener">github.com/lorem111/strawberry-voice</a>.
-    </p>
-
-    <h2>9. Changes &amp; Contact</h2>
+    <h2>8. Changes &amp; Contact</h2>
     <p>
       We may update this Privacy Policy from time to time; updates will be posted on this page with a revised date.
       For any privacy questions or requests, contact Loremi Dev at
