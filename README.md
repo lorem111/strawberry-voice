@@ -86,7 +86,3 @@ Unit tests cover the conversation state machine (`app/src/test/`); CI runs lint 
 MIT License
 
 
-
-## Author
-
-Built by [Hans Kärtner](https://www.hans.ee/) — read the [Strawberry project writeup](https://www.hans.ee/projects/strawberry).
