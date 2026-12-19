@@ -1,5 +1,6 @@
 package com.lorem.strawberry.conversation
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,9 +8,12 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.lorem.strawberry.MainActivity
 import com.lorem.strawberry.R
@@ -33,7 +37,18 @@ class ConversationService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIFICATION_ID, buildNotification())
+        try {
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), type)
+        } catch (e: SecurityException) {
+            // Android 14+ requires RECORD_AUDIO to be granted before starting a microphone FGS
+            stopSelf()
+            return START_NOT_STICKY
+        }
         return START_NOT_STICKY
     }
 
@@ -90,12 +105,22 @@ class ConversationServiceController @Inject constructor(
         val intent = Intent(context, ConversationService::class.java)
         try {
             if (active) {
+                val hasMicPermission = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!hasMicPermission) {
+                    this.active = false
+                    logger.d(TAG, "Skipping microphone FGS start without RECORD_AUDIO permission")
+                    return
+                }
                 ContextCompat.startForegroundService(context, intent)
             } else {
                 context.stopService(intent)
             }
         } catch (e: Exception) {
             // E.g. FGS start restrictions when backgrounded — log, don't crash the loop
+            this.active = false
             logger.w(TAG, "Foreground service toggle failed: ${e.message}")
         }
     }

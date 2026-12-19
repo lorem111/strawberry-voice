@@ -22,7 +22,9 @@ data class AssistantUiState(
     val isSpeaking: Boolean = false,
     val isThinking: Boolean = false,
     val partialSpeech: String = "",
+    val audioLevel: Float = 0f,
     val error: String? = null,
+    val actionNotice: String? = null,
     val ttsLatencyMs: Long? = null
 )
 
@@ -39,7 +41,7 @@ class AssistantViewModel @Inject constructor(
 
     val isOnline: StateFlow<Boolean> = connectivityObserver.isOnline
 
-    val uiState: StateFlow<AssistantUiState> = combine(
+    private val coreState = combine(
         orchestrator.state,
         orchestrator.messages,
         orchestrator.partialSpeech,
@@ -55,6 +57,14 @@ class AssistantViewModel @Inject constructor(
             error = error,
             ttsLatencyMs = latency
         )
+    }
+
+    val uiState: StateFlow<AssistantUiState> = combine(
+        coreState,
+        orchestrator.audioLevel,
+        orchestrator.lastActionNotice
+    ) { base, level, notice ->
+        base.copy(audioLevel = level, actionNotice = notice)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AssistantUiState())
 
     val chats: StateFlow<List<ChatSummary>> = orchestrator.chats
@@ -62,9 +72,9 @@ class AssistantViewModel @Inject constructor(
 
     val activeChatId: StateFlow<Long?> = orchestrator.activeChatId
 
-    /** Local path of an image attached to the next message, if any. */
-    private val _pendingImagePath = MutableStateFlow<String?>(null)
-    val pendingImagePath: StateFlow<String?> = _pendingImagePath.asStateFlow()
+    /** Local paths of images attached to the next message, in the order added. */
+    private val _pendingImagePaths = MutableStateFlow<List<String>>(emptyList())
+    val pendingImagePaths: StateFlow<List<String>> = _pendingImagePaths.asStateFlow()
 
     fun startListening() = orchestrator.startListening()
 
@@ -72,21 +82,31 @@ class AssistantViewModel @Inject constructor(
 
     fun stopSpeaking() = orchestrator.stopSpeaking()
 
+    fun speakMessage(text: String) = orchestrator.speakMessage(text)
+
+    fun regenerateLastReply() = orchestrator.regenerateLastReply()
+
+    fun exportActiveChatMarkdown(): String? = orchestrator.exportActiveChatMarkdown()
+
     fun clearError() = orchestrator.clearError()
 
+    fun clearActionNotice() = orchestrator.clearActionNotice()
+
     fun sendMessage(text: String) {
-        orchestrator.sendTextMessage(text, _pendingImagePath.value)
-        _pendingImagePath.value = null
+        orchestrator.sendTextMessage(text, _pendingImagePaths.value)
+        _pendingImagePaths.value = emptyList()
     }
 
     fun attachImage(uri: Uri) {
         viewModelScope.launch {
-            _pendingImagePath.value = imageStore.importImage(uri)
+            imageStore.importImage(uri)?.let { path ->
+                _pendingImagePaths.value = _pendingImagePaths.value + path
+            }
         }
     }
 
-    fun removePendingImage() {
-        _pendingImagePath.value = null
+    fun removePendingImage(path: String) {
+        _pendingImagePaths.value = _pendingImagePaths.value - path
     }
 
     fun newChat() = orchestrator.newChat()

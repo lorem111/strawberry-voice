@@ -18,5 +18,5 @@ data class Message(
     val content: String,
     val isUser: Boolean,
     val isLoading: Boolean = false,
-    val imagePath: String? = null
+    val imagePaths: List<String> = emptyList()
 )
