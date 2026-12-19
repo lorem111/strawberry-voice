@@ -82,6 +82,8 @@ class AssistantViewModel @Inject constructor(
 
     fun stopSpeaking() = orchestrator.stopSpeaking()
 
+    fun stopGenerating() = orchestrator.stopGenerating()
+
     fun speakMessage(text: String) = orchestrator.speakMessage(text)
 
     fun regenerateLastReply() = orchestrator.regenerateLastReply()
@@ -98,15 +100,19 @@ class AssistantViewModel @Inject constructor(
     }
 
     fun attachImage(uri: Uri) {
+        if (_pendingImagePaths.value.size >= 4) return
         viewModelScope.launch {
             imageStore.importImage(uri)?.let { path ->
-                _pendingImagePaths.value = _pendingImagePaths.value + path
+                if (_pendingImagePaths.value.size < 4) {
+                    _pendingImagePaths.value = _pendingImagePaths.value + path
+                }
             }
         }
     }
 
     fun removePendingImage(path: String) {
         _pendingImagePaths.value = _pendingImagePaths.value - path
+        runCatching { java.io.File(path).delete() }
     }
 
     fun newChat() = orchestrator.newChat()

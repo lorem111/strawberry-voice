@@ -15,8 +15,10 @@ sealed interface ConversationState {
 }
 
 data class Message(
+    val id: String = "",
     val content: String,
     val isUser: Boolean,
     val isLoading: Boolean = false,
+    val isStreaming: Boolean = false,
     val imagePaths: List<String> = emptyList()
 )
