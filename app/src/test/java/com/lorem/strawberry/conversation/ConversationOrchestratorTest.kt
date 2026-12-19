@@ -1,5 +1,7 @@
 package com.lorem.strawberry.conversation
 
+import com.lorem.strawberry.actions.VoiceAction
+import com.lorem.strawberry.actions.VoiceActionParser
 import com.lorem.strawberry.core.LlmClient
 import com.lorem.strawberry.core.LlmReply
 import com.lorem.strawberry.core.TtsEngine
@@ -92,16 +94,16 @@ class ConversationOrchestratorTest {
     }
 
     @Test
-    fun `typed message with image carries the image into history and store`() = runTest {
-        val llm = FakeLlm(Result.success(LlmReply("nice photo")))
+    fun `typed message with images carries them into history and store`() = runTest {
+        val llm = FakeLlm(Result.success(LlmReply("nice photos")))
         activeLlm.value = llm
         val orchestrator = createOrchestrator()
 
-        orchestrator.sendTextMessage("what is this?", imagePath = "/data/img.jpg")
+        orchestrator.sendTextMessage("what is this?", imagePaths = listOf("/data/img.jpg", "/data/img2.jpg"))
         runCurrent()
 
-        assertEquals("/data/img.jpg", llm.lastHistory.first().imagePath)
-        assertEquals("/data/img.jpg", orchestrator.messages.value[0].imagePath)
+        assertEquals(listOf("/data/img.jpg", "/data/img2.jpg"), llm.lastHistory.first().imagePaths)
+        assertEquals(listOf("/data/img.jpg", "/data/img2.jpg"), orchestrator.messages.value[0].imagePaths)
     }
 
     @Test
@@ -115,8 +117,8 @@ class ConversationOrchestratorTest {
 
         assertNotNull(orchestrator.activeChatId.value)
         val chat = chatStore.chats.first().single()
-        assertEquals(40, chat.title.length)
-        assertTrue("plan my weekend trip to the mountains please".startsWith(chat.title.take(20)))
+        assertTrue(chat.title.length <= 40)
+        assertTrue(chat.title.startsWith("Plan my weekend trip"))
     }
 
     @Test
@@ -226,7 +228,23 @@ class ConversationOrchestratorTest {
         runCurrent()
 
         assertEquals(ConversationState.Idle, orchestrator.state.value)
-        assertTrue(orchestrator.lastError.value!!.contains("OpenRouter"))
+        assertTrue(orchestrator.lastError.value!!.contains("Connecting to Strawberry"))
+    }
+
+    @Test
+    fun `voice reply strips markdown syntax before sending to tts`() = runTest {
+        activeLlm.value = FakeLlm(Result.success(LlmReply("**Hello** *world*! Check [this link](https://example.com) and `code`.")))
+        val orchestrator = createOrchestrator()
+
+        speech.emitResult("format test")
+        runCurrent()
+
+        assertEquals("Hello world!", tts.spoken.first())
+        tts.finishSpeaking()
+        runCurrent()
+        assertEquals(listOf("Hello world!", "Check this link and code."), tts.spoken)
+        // Original rich text is preserved in chat bubbles
+        assertEquals("**Hello** *world*! Check [this link](https://example.com) and `code`.", orchestrator.messages.value[1].content)
     }
 
     @Test
@@ -382,5 +400,64 @@ class ConversationOrchestratorTest {
         speech.resetState()
         runCurrent()
         assertFalse(foreground.serviceRunning)
+    }
+
+    @Test
+    fun `primary tts failure seamlessly fails over to fallback local tts`() = runTest {
+        val primary = FakeTts(id = "cartesia", failNextSpeak = true)
+        val backup = FakeTts(id = "local")
+        activeTts.value = primary
+        activeLlm.value = FakeLlm(Result.success(LlmReply("Backup voice works.")))
+
+        val orchestrator = ConversationOrchestrator(
+            scope = backgroundScope,
+            speech = speech,
+            sco = sco,
+            chatStore = chatStore,
+            activeTts = activeTts,
+            activeLlm = activeLlm,
+            settings = settings,
+            foreground = foreground,
+            logger = NoopLogger(),
+            systemPrompt = { "test" },
+            fallbackTts = MutableStateFlow(backup)
+        )
+        runCurrent()
+
+        speech.emitResult("hello")
+        runCurrent()
+
+        assertTrue(primary.spoken.isEmpty())
+        assertEquals(listOf("Backup voice works."), backup.spoken)
+        assertEquals(ConversationState.Speaking, orchestrator.state.value)
+        assertNull(orchestrator.lastError.value)
+    }
+
+    @Test
+    fun `voice action parser extracts timer and strips raw directive tag`() {
+        val parsed = VoiceActionParser.parse("Setting a timer for 10 minutes!\n[ACTION:timer|600|Pasta]")
+        assertEquals("Setting a timer for 10 minutes!", parsed.displayText)
+        assertEquals(1, parsed.actions.size)
+        assertEquals(VoiceAction.SetTimer(600, "Pasta"), parsed.actions.first())
+    }
+
+    @Test
+    fun `regenerate replaces last assistant message instead of duplicating`() = runTest {
+        val llm = FakeLlm(Result.success(LlmReply("first answer")))
+        activeLlm.value = llm
+        val orchestrator = createOrchestrator()
+
+        orchestrator.sendTextMessage("question")
+        runCurrent()
+        assertEquals(2, orchestrator.messages.value.size)
+        assertEquals("first answer", orchestrator.messages.value[1].content)
+
+        llm.reply = Result.success(LlmReply("better answer"))
+        orchestrator.regenerateLastReply()
+        runCurrent()
+
+        assertEquals(2, orchestrator.messages.value.size)
+        assertEquals("question", orchestrator.messages.value[0].content)
+        assertEquals("better answer", orchestrator.messages.value[1].content)
     }
 }

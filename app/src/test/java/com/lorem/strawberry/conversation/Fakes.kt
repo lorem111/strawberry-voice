@@ -21,6 +21,7 @@ class FakeSpeechInput : SpeechInput {
     val stateFlow = MutableStateFlow<SpeechState>(SpeechState.Idle)
     override val state: StateFlow<SpeechState> = stateFlow
     override val partialResults = MutableStateFlow("")
+    override val audioLevel = MutableStateFlow(0f)
     override var continuousListening: Boolean = false
 
     var startCalls = 0
@@ -79,16 +80,21 @@ class FakeSco : ScoController {
     override fun destroy() {}
 }
 
-class FakeTts : TtsEngine {
+class FakeTts(override val id: String = "fake", var failNextSpeak: Boolean = false) : TtsEngine {
     val stateFlow = MutableStateFlow<TtsState>(TtsState.Idle)
     override val state: StateFlow<TtsState> = stateFlow
-    override val id: String = "fake"
     override var voice: String? = null
     override var useVoiceCommunication: Boolean = false
+    override var speechRate: Float = 1.0f
 
     val spoken = mutableListOf<String>()
 
     override fun speak(text: String) {
+        if (failNextSpeak) {
+            failNextSpeak = false
+            stateFlow.value = TtsState.Error("Simulated TTS error")
+            return
+        }
         spoken += text
         stateFlow.value = TtsState.Speaking()
     }
@@ -147,11 +153,19 @@ class FakeChatStore : ChatStore {
         return id
     }
 
-    override suspend fun appendMessage(chatId: Long, role: String, text: String, imagePath: String?) {
-        flowFor(chatId).value += StoredMessage(nextMessageId++, role, text, imagePath)
+    override suspend fun appendMessage(chatId: Long, role: String, text: String, imagePaths: List<String>) {
+        flowFor(chatId).value += StoredMessage(nextMessageId++, role, text, imagePaths)
     }
 
     override suspend fun getHistory(chatId: Long): List<StoredMessage> = flowFor(chatId).value
+
+    override suspend fun deleteLastAssistantMessage(chatId: Long) {
+        val current = flowFor(chatId).value
+        val idx = current.indexOfLast { it.role == "assistant" }
+        if (idx >= 0) {
+            flowFor(chatId).value = current.toMutableList().apply { removeAt(idx) }
+        }
+    }
 
     override suspend fun deleteChat(chatId: Long) {
         chatsFlow.value = chatsFlow.value.filterNot { it.id == chatId }
