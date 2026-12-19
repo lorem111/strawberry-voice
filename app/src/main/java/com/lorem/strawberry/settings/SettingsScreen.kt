@@ -34,19 +34,10 @@ import androidx.core.content.ContextCompat
 import com.lorem.strawberry.BuildConfig
 import com.lorem.strawberry.auth.SecureStorage
 import com.lorem.strawberry.tts.availableCartesiaVoices
+import kotlinx.coroutines.launch
+import java.util.Locale
 
 private const val PRIVACY_POLICY_URL = "https://lorem111.github.io/strawberry-voice/privacy.html"
-
-// ============================================================================
-// DO NOT MODIFY THESE MODEL IDS - They must match OpenRouter's exact model IDs
-// ============================================================================
-val availableLlmModels = listOf(
-    LlmModelId.GUEST_FREE to "Strawberry Free",
-    "google/gemini-3-flash-preview" to "Gemini 3.0 Flash",
-    "google/gemini-2.5-flash" to "Gemini 2.5 Flash",
-    "openai/gpt-5-mini" to "GPT-5 Mini",
-    "anthropic/claude-haiku-4.5" to "Claude Haiku 4.5",
-)
 
 val availableTtsEngines = listOf(
     TtsEngineId.CARTESIA to "HD Voice (Streaming)",
@@ -70,6 +61,7 @@ fun SettingsScreen(
     isSignedIn: Boolean,
     isPro: Boolean = false,
     showUpgradeBanner: Boolean = false,
+    monthlyPriceLabel: String = "",
     onNavigateBack: () -> Unit,
     onNavigateToSignIn: () -> Unit,
     onNavigateToPaywall: () -> Unit,
@@ -77,6 +69,7 @@ fun SettingsScreen(
     onUpdateCartesiaVoice: (String) -> Unit,
     onUpdateSpeechRate: (Float) -> Unit,
     onPreviewVoice: (String?) -> Unit,
+    onStopPreview: () -> Unit = {},
     onUpdateContinuousListening: (Boolean) -> Unit,
     onUpdateCarMode: (Boolean) -> Unit,
     onUpdateGeminiSearch: (Boolean) -> Unit,
@@ -85,10 +78,17 @@ fun SettingsScreen(
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
     var showCartesiaVoiceDialog by remember { mutableStateOf(false) }
     var showTtsEngineDialog by remember { mutableStateOf(false) }
     var showSignOutDialog by remember { mutableStateOf(false) }
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
+
+    // Stop any playing voice preview when leaving Settings
+    DisposableEffect(Unit) {
+        onDispose { onStopPreview() }
+    }
 
     val effectiveTtsEngine = if (!isSignedIn && settings.ttsEngine == TtsEngineId.CARTESIA) {
         TtsEngineId.LOCAL
@@ -101,6 +101,23 @@ fun SettingsScreen(
     ) { granted ->
         if (granted) {
             onUpdateCarMode(true)
+        } else {
+            scope.launch {
+                val res = snackbarHostState.showSnackbar(
+                    message = "Bluetooth permission is needed for Car Mode",
+                    actionLabel = "Settings",
+                    duration = SnackbarDuration.Short
+                )
+                if (res == SnackbarResult.ActionPerformed) {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", context.packageName, null)
+                            }
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -123,6 +140,7 @@ fun SettingsScreen(
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = { Text("Settings") },
@@ -175,8 +193,10 @@ fun SettingsScreen(
                             Text(
                                 text = if (isPro) {
                                     "Manage your Google Play subscription"
+                                } else if (monthlyPriceLabel.isNotBlank()) {
+                                    "Higher HD voice limits & faster AI • $monthlyPriceLabel/mo"
                                 } else {
-                                    "HD voices & generous monthly usage • \$4.99/mo"
+                                    "Higher HD voice limits & faster flagship AI"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -211,7 +231,7 @@ fun SettingsScreen(
                             color = MaterialTheme.colorScheme.error
                         )
                     },
-                    supportingContent = { Text("Request deletion of your account and server-side keys") },
+                    supportingContent = { Text("Request deletion of your account and associated data") },
                     leadingContent = {
                         Icon(
                             Icons.Default.DeleteForever,
@@ -250,14 +270,14 @@ fun SettingsScreen(
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
-            // TTS Section
-            SectionHeader("Text-to-Speech")
+            // Voice Section
+            SectionHeader("Voice")
 
             val currentTtsEngineName = availableTtsEngines.find { it.first == effectiveTtsEngine }?.second
                 ?: effectiveTtsEngine
 
             ListItem(
-                headlineContent = { Text("TTS Engine") },
+                headlineContent = { Text("Voice Quality") },
                 supportingContent = {
                     Text(
                         if (!isSignedIn) "$currentTtsEngineName (Sign in for HD voices)"
@@ -303,7 +323,8 @@ fun SettingsScreen(
                 )
             }
 
-            // Voice speed slider (0.75x .. 1.50x)
+            // Voice speed slider (0.75x .. 1.50x) — smooth local drag, persists on release
+            var sliderRate by remember(settings.speechRate) { mutableFloatStateOf(settings.speechRate) }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -319,16 +340,18 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodyLarge
                     )
                     Text(
-                        text = String.format("%.2fx", settings.speechRate),
+                        text = String.format(Locale.US, "%.2fx", sliderRate),
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
                 Slider(
-                    value = settings.speechRate,
+                    value = sliderRate,
                     onValueChange = { raw ->
-                        val snapped = (kotlin.math.round(raw * 20f) / 20f).coerceIn(0.75f, 1.5f)
-                        onUpdateSpeechRate(snapped)
+                        sliderRate = (kotlin.math.round(raw * 20f) / 20f).coerceIn(0.75f, 1.5f)
+                    },
+                    onValueChangeFinished = {
+                        onUpdateSpeechRate(sliderRate)
                     },
                     valueRange = 0.75f..1.5f,
                     steps = 14
@@ -448,11 +471,11 @@ fun SettingsScreen(
         }
     }
 
-    // TTS Engine Selection Dialog
+    // Voice Quality Selection Dialog
     if (showTtsEngineDialog) {
         AlertDialog(
             onDismissRequest = { showTtsEngineDialog = false },
-            title = { Text("Select TTS Engine") },
+            title = { Text("Voice Quality") },
             text = {
                 Column {
                     availableTtsEngines.forEach { (engineId, engineName) ->
@@ -515,8 +538,14 @@ fun SettingsScreen(
 
     // Voice Selection Dialog
     if (showCartesiaVoiceDialog) {
+        DisposableEffect(Unit) {
+            onDispose { onStopPreview() }
+        }
         AlertDialog(
-            onDismissRequest = { showCartesiaVoiceDialog = false },
+            onDismissRequest = {
+                onStopPreview()
+                showCartesiaVoiceDialog = false
+            },
             title = { Text("Select Voice") },
             text = {
                 Column(
@@ -527,6 +556,7 @@ fun SettingsScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
+                                    onStopPreview()
                                     onUpdateCartesiaVoice(voiceId)
                                     showCartesiaVoiceDialog = false
                                 }
@@ -536,6 +566,7 @@ fun SettingsScreen(
                             RadioButton(
                                 selected = voiceId == settings.cartesiaVoice,
                                 onClick = {
+                                    onStopPreview()
                                     onUpdateCartesiaVoice(voiceId)
                                     showCartesiaVoiceDialog = false
                                 }
@@ -563,7 +594,10 @@ fun SettingsScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showCartesiaVoiceDialog = false }) {
+                TextButton(onClick = {
+                    onStopPreview()
+                    showCartesiaVoiceDialog = false
+                }) {
                     Text("Close")
                 }
             }
@@ -600,7 +634,7 @@ fun SettingsScreen(
             onDismissRequest = { showDeleteAccountDialog = false },
             title = { Text("Delete Account") },
             text = {
-                Text("This opens our account deletion page to remove your account and server-side keys, and signs you out on this device.")
+                Text("This opens our account deletion page to remove your account and associated data, and signs you out on this device.")
             },
             confirmButton = {
                 TextButton(
