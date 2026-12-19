@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalContext
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -18,6 +19,8 @@ import com.lorem.strawberry.auth.SignInScreen
 import com.lorem.strawberry.billing.BillingManager
 import com.lorem.strawberry.billing.PaywallScreen
 import com.lorem.strawberry.conversation.AssistantScreen
+import com.lorem.strawberry.conversation.ConversationOrchestrator
+import com.lorem.strawberry.conversation.ConversationState
 import com.lorem.strawberry.di.EngineRegistry
 import com.lorem.strawberry.review.ReviewPromptManager
 import com.lorem.strawberry.settings.AppSettings
@@ -28,8 +31,11 @@ import com.lorem.strawberry.settings.SettingsScreen
 import com.lorem.strawberry.telemetry.UsageLogger
 import com.lorem.strawberry.ui.theme.StrawberryTheme
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 
 private const val TAG = "MainActivity"
@@ -44,10 +50,16 @@ class MainActivity : ComponentActivity() {
     lateinit var secureStorage: SecureStorage
 
     @Inject
+    lateinit var authService: AuthService
+
+    @Inject
     lateinit var billingManager: BillingManager
 
     @Inject
     lateinit var engineRegistry: EngineRegistry
+
+    @Inject
+    lateinit var orchestrator: ConversationOrchestrator
 
     @Inject
     lateinit var reviewPromptManager: ReviewPromptManager
@@ -58,22 +70,32 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        val autoStartListening = shouldAutoListen(intent)
+        // Only honor auto-start on fresh launch (not activity recreation after rotation)
+        val autoStartListening = savedInstanceState == null && shouldAutoListen(intent)
 
         setContent {
             StrawberryTheme {
                 val listenTrigger by listenRequestCounter.collectAsState()
                 val shouldReview by reviewPromptManager.shouldPromptReview.collectAsState()
-                LaunchedEffect(shouldReview) {
-                    if (shouldReview) {
-                        reviewPromptManager.launchIfEligible(this@MainActivity)
+                val convState by orchestrator.state.collectAsState()
+
+                // Calm review prompt: wait until conversation is smoothly Idle for 2s and never interrupt ASSIST launches
+                LaunchedEffect(shouldReview, convState) {
+                    if (shouldReview && convState is ConversationState.Idle && !autoStartListening) {
+                        delay(2000)
+                        if (orchestrator.state.value is ConversationState.Idle) {
+                            reviewPromptManager.launchIfEligible(this@MainActivity)
+                        }
                     }
                 }
+
                 MainNavigation(
                     settingsDataStore = settingsDataStore,
                     secureStorage = secureStorage,
+                    authService = authService,
                     billingManager = billingManager,
                     engineRegistry = engineRegistry,
+                    orchestrator = orchestrator,
                     autoStartListening = autoStartListening,
                     listenTrigger = listenTrigger
                 )
@@ -100,8 +122,10 @@ class MainActivity : ComponentActivity() {
 fun MainNavigation(
     settingsDataStore: SettingsDataStore,
     secureStorage: SecureStorage,
+    authService: AuthService,
     billingManager: BillingManager,
     engineRegistry: EngineRegistry,
+    orchestrator: ConversationOrchestrator,
     autoStartListening: Boolean = false,
     listenTrigger: Int = 0
 ) {
@@ -109,13 +133,13 @@ fun MainNavigation(
     val settings by settingsDataStore.settings.collectAsState(initial = AppSettings())
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val authService = remember { AuthService() }
+    val guestMutex = remember { Mutex() }
 
     // Reactive auth & subscription snapshot updated whenever SecureStorage changes
     var isSignedIn by remember { mutableStateOf(secureStorage.isSignedIn) }
     var isPro by remember { mutableStateOf(secureStorage.isPro) }
     val billingState by billingManager.uiState.collectAsState()
-    var returnToPaywallAfterSignIn by remember { mutableStateOf(false) }
+    var returnToPaywallAfterSignIn by rememberSaveable { mutableStateOf(false) }
     var guestConnecting by remember { mutableStateOf(false) }
     var guestError by remember { mutableStateOf<String?>(null) }
 
@@ -126,18 +150,25 @@ fun MainNavigation(
         }
     }
 
+    // Initialize Google Play Billing for all users (guests + signed-in) so Pro offers load smoothly
     LaunchedEffect(isSignedIn) {
-        if (isSignedIn) {
-            billingManager.initialize()
+        billingManager.initialize()
+    }
+
+    // If invoked via Widget / Quick Settings Tile / ASSIST while on Settings or Paywall, return to Assistant
+    LaunchedEffect(listenTrigger) {
+        if (listenTrigger > 0 && navController.currentDestination?.route != "assistant") {
+            navController.popBackStack("assistant", inclusive = false)
         }
     }
 
-    suspend fun ensureGuestCredentials() {
-        if (secureStorage.hasAnyCredentials()) {
+    suspend fun ensureGuestCredentials() = guestMutex.withLock {
+        if (secureStorage.hasAnyCredentials() || secureStorage.isSignedIn) {
             guestConnecting = false
             guestError = null
-            return
+            return@withLock
         }
+        val gen = secureStorage.currentAuthGeneration
         guestConnecting = true
         guestError = null
         val installId = secureStorage.getOrCreateInstallId()
@@ -146,17 +177,21 @@ fun MainNavigation(
             onSuccess = { resp ->
                 val key = resp.openRouterKey
                 if (!key.isNullOrBlank()) {
-                    secureStorage.saveGuestCredentials(key)
-                    settingsDataStore.updateLlmModel(resp.defaultModel ?: LlmModelId.GUEST_FREE)
-                    Log.d(TAG, "Guest Mode ready (model=${resp.defaultModel ?: LlmModelId.GUEST_FREE})")
+                    val saved = secureStorage.saveGuestCredentials(key, expectedGeneration = gen)
+                    if (saved) {
+                        settingsDataStore.updateLlmModel(resp.defaultModel ?: LlmModelId.GUEST_FREE)
+                        Log.d(TAG, "Guest Mode ready")
+                    }
                 } else {
-                    guestError = "Could not connect to free mode"
+                    guestError = "Unable to connect right now — please tap Retry"
                 }
                 guestConnecting = false
             },
             onFailure = { e ->
                 Log.w(TAG, "Guest provisioning failed: ${e.message}")
-                guestError = "Unable to connect — check your internet connection"
+                if (!secureStorage.isSignedIn) {
+                    guestError = "Unable to connect — check your internet connection"
+                }
                 guestConnecting = false
             }
         )
@@ -175,11 +210,12 @@ fun MainNavigation(
                 onSuccess = { idToken ->
                     authService.authenticate(idToken).fold(
                         onSuccess = { resp ->
-                            secureStorage.saveAuthResponse(resp)
-                            UsageLogger.setUserEmail(resp.user?.email)
-                            UsageLogger.setSessionToken(secureStorage.sessionToken)
+                            if (secureStorage.saveAuthResponse(resp)) {
+                                UsageLogger.setUserEmail(resp.user?.email)
+                                UsageLogger.setSessionToken(secureStorage.sessionToken)
+                            }
                         },
-                        onFailure = { /* Keep working for OpenRouter; Cartesia falls back to Local TTS. */ }
+                        onFailure = { /* Keep working with existing key; Local TTS fallback handles voice. */ }
                     )
                 },
                 onFailure = { /* Silent re-auth unavailable; Local TTS fallback handles voice. */ }
@@ -196,6 +232,11 @@ fun MainNavigation(
                 guestConnecting = guestConnecting,
                 guestError = guestError,
                 onRetryGuestProvisioning = { scope.launch { ensureGuestCredentials() } },
+                onConnectivityRestored = {
+                    if (!billingState.storeProductsLoaded) {
+                        billingManager.initialize()
+                    }
+                },
                 autoStartListening = autoStartListening,
                 listenTrigger = listenTrigger
             )
@@ -203,11 +244,12 @@ fun MainNavigation(
         composable("signin") {
             SignInScreen(
                 secureStorage = secureStorage,
+                authService = authService,
                 onSignInComplete = {
                     guestConnecting = false
                     guestError = null
                     scope.launch {
-                        if (settings.llmModel == LlmModelId.GUEST_FREE) {
+                        if (LlmModelId.isFreeModel(settings.llmModel)) {
                             settingsDataStore.updateLlmModel(LlmModelId.SIGNED_IN_DEFAULT)
                         }
                     }
@@ -249,22 +291,36 @@ fun MainNavigation(
                 isSignedIn = isSignedIn,
                 isPro = isPro,
                 showUpgradeBanner = billingState.storeProductsLoaded,
-                onNavigateBack = { navController.popBackStack() },
+                monthlyPriceLabel = billingState.monthlyOffer.formattedPrice,
+                onNavigateBack = {
+                    engineRegistry.stopPreview()
+                    navController.popBackStack()
+                },
                 onNavigateToSignIn = {
+                    engineRegistry.stopPreview()
                     returnToPaywallAfterSignIn = false
                     navController.navigate("signin")
                 },
-                onNavigateToPaywall = { navController.navigate("paywall") },
+                onNavigateToPaywall = {
+                    engineRegistry.stopPreview()
+                    navController.navigate("paywall")
+                },
                 onUpdateTtsEngine = { scope.launch { settingsDataStore.updateTtsEngine(it) } },
                 onUpdateCartesiaVoice = { scope.launch { settingsDataStore.updateCartesiaVoice(it) } },
                 onUpdateSpeechRate = { scope.launch { settingsDataStore.updateSpeechRate(it) } },
                 onPreviewVoice = { voiceId -> engineRegistry.previewVoice(voiceId) },
+                onStopPreview = { engineRegistry.stopPreview() },
                 onUpdateContinuousListening = { scope.launch { settingsDataStore.updateContinuousListening(it) } },
                 onUpdateCarMode = { scope.launch { settingsDataStore.updateCarMode(it) } },
                 onUpdateGeminiSearch = { scope.launch { settingsDataStore.updateGeminiSearch(it) } },
                 onUpdateBargeIn = { scope.launch { settingsDataStore.updateBargeIn(it) } },
-                onNavigateToDebugLog = { navController.navigate("debuglog") },
+                onNavigateToDebugLog = {
+                    engineRegistry.stopPreview()
+                    navController.navigate("debuglog")
+                },
                 onSignOut = {
+                    engineRegistry.stopPreview()
+                    orchestrator.newChat()
                     GoogleSignInManager(context).signOut()
                     secureStorage.clearAll(keepInstallId = true)
                     UsageLogger.setUserEmail(null)
