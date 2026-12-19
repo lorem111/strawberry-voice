@@ -22,14 +22,14 @@ fun prop(name: String, default: String = ""): String =
 
 android {
     namespace = "com.lorem.strawberry"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.lorem.strawberry"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 17
-        versionName = "0.17"
+        targetSdk = 36
+        versionCode = 20
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -124,6 +124,12 @@ dependencies {
 
     // Google Sign-In (Legacy)
     implementation(libs.play.services.auth)
+
+    // Google Play Billing (direct subscriptions)
+    implementation(libs.play.billing)
+
+    // Google Play In-App Review
+    implementation(libs.play.review)
 
     // Encrypted SharedPreferences
     implementation(libs.security.crypto)
