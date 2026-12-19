@@ -19,6 +19,7 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import io.ktor.utils.io.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -236,13 +237,30 @@ class OpenRouterApi(
             } else {
                 Result.success(LlmReply(text = reply))
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logger.e(TAG, "OpenRouter request failed", e)
-            Result.failure(e)
+            Result.failure(Exception(friendlyTransportError(e)))
         }
     }
 
     private fun isRetryableStatus(code: Int): Boolean = code == 429 || code in 500..599
+
+    private fun friendlyTransportError(e: Exception): String = when (e) {
+        is io.ktor.client.plugins.HttpRequestTimeoutException,
+        is java.net.SocketTimeoutException -> "Request timed out — please try again."
+        is java.net.UnknownHostException,
+        is java.net.ConnectException,
+        is javax.net.ssl.SSLException,
+        is java.io.IOException -> "Connection issue — please check your internet and try again."
+        else -> e.message?.takeIf {
+            it.isNotBlank() &&
+                !it.contains("openrouter", ignoreCase = true) &&
+                !it.contains("http", ignoreCase = true) &&
+                !it.contains("exception", ignoreCase = true)
+        } ?: "Something went wrong — please try again."
+    }
 
     private suspend fun chatStreaming(
         messages: List<OrRequestMessage>,
@@ -261,6 +279,9 @@ class OpenRouterApi(
             try {
                 client.preparePost(API_URL) {
                     applyHeaders()
+                    timeout {
+                        requestTimeoutMillis = HttpTimeout.INFINITE_TIMEOUT_MS
+                    }
                     setBody(buildRequest(messages = messages, stream = true))
                 }.execute { response ->
                     if (response.status.value != 200) {
@@ -314,20 +335,22 @@ class OpenRouterApi(
                 }
 
                 return Result.success(LlmReply(text = fullText.toString()))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 logger.e(TAG, "OpenRouter streaming request failed (attempt $attempt)", e)
                 // Surface partial text if we already streamed content to the user
                 if (fullText.isNotEmpty()) {
                     return Result.success(LlmReply(text = fullText.toString()))
                 }
-                lastError = e
+                lastError = Exception(friendlyTransportError(e))
                 val isNetworkBlip = retryable || e is java.io.IOException || e is io.ktor.client.plugins.HttpRequestTimeoutException
                 if (isNetworkBlip && attempt < maxAttempts) {
                     logger.w(TAG, "Retrying OpenRouter stream after transient error...")
                     delay(650)
                     continue
                 }
-                return Result.failure(e)
+                return Result.failure(lastError)
             }
         }
 
