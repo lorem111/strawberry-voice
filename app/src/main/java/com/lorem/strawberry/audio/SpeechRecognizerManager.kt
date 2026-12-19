@@ -37,6 +37,9 @@ class SpeechRecognizerManager @Inject constructor(
     private val _partialResults = MutableStateFlow("")
     override val partialResults: StateFlow<String> = _partialResults.asStateFlow()
 
+    private val _audioLevel = MutableStateFlow(0f)
+    override val audioLevel: StateFlow<Float> = _audioLevel.asStateFlow()
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
@@ -68,12 +71,18 @@ class SpeechRecognizerManager @Inject constructor(
             logger.d(TAG, "onBeginningOfSpeech")
         }
 
-        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onRmsChanged(rmsdB: Float) {
+            // Typical Android SpeechRecognizer RMS ranges roughly from -2 dB (quiet) to 10 dB (loud)
+            val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+            // Light exponential smoothing for silky visual animation
+            _audioLevel.value = (_audioLevel.value * 0.45f) + (normalized * 0.55f)
+        }
 
         override fun onBufferReceived(buffer: ByteArray?) {}
 
         override fun onEndOfSpeech() {
             logger.d(TAG, "onEndOfSpeech")
+            _audioLevel.value = 0f
         }
 
         override fun onError(error: Int) {
@@ -131,6 +140,7 @@ class SpeechRecognizerManager @Inject constructor(
         }
 
         override fun onResults(results: Bundle?) {
+            _audioLevel.value = 0f
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             val text = matches?.firstOrNull() ?: ""
             logger.d(TAG, "onResults: $text")
@@ -226,6 +236,7 @@ class SpeechRecognizerManager @Inject constructor(
 
     override fun stopListening() {
         shouldAutoRestart = false
+        _audioLevel.value = 0f
         speechRecognizer?.stopListening()
     }
 
@@ -247,6 +258,7 @@ class SpeechRecognizerManager @Inject constructor(
     override fun resetState() {
         _state.value = SpeechState.Idle
         _partialResults.value = ""
+        _audioLevel.value = 0f
     }
 
     override fun destroy() {
