@@ -25,14 +25,16 @@ class RoomChatStore @Inject constructor(
         return dao.insertChat(ChatEntity(title = title, createdAt = now, updatedAt = now))
     }
 
-    override suspend fun appendMessage(chatId: Long, role: String, text: String, imagePath: String?) {
+    override suspend fun appendMessage(chatId: Long, role: String, text: String, imagePaths: List<String>) {
         val now = System.currentTimeMillis()
         dao.insertMessage(
             ChatMessageEntity(
                 chatId = chatId,
                 role = role,
                 content = text,
-                imagePath = imagePath,
+                // Multiple paths are stored newline-joined in the single TEXT column
+                // (paths never contain newlines) so no schema migration is needed.
+                imagePath = imagePaths.joinToString("\n").ifEmpty { null },
                 createdAt = now
             )
         )
@@ -42,6 +44,10 @@ class RoomChatStore @Inject constructor(
     override suspend fun getHistory(chatId: Long): List<StoredMessage> =
         dao.messagesOnce(chatId).map { it.toStored() }
 
+    override suspend fun deleteLastAssistantMessage(chatId: Long) {
+        dao.deleteLastAssistantMessage(chatId)
+    }
+
     override suspend fun deleteChat(chatId: Long) {
         dao.deleteChat(chatId) // messages cascade
     }
@@ -50,6 +56,6 @@ class RoomChatStore @Inject constructor(
         id = id,
         role = role,
         text = content,
-        imagePath = imagePath
+        imagePaths = imagePath?.split("\n")?.filter { it.isNotBlank() } ?: emptyList()
     )
 }

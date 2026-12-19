@@ -69,6 +69,13 @@ interface ChatDao {
 
     @Insert
     suspend fun insertMessage(message: ChatMessageEntity): Long
+
+    @Query(
+        "DELETE FROM messages WHERE id = (" +
+            "SELECT id FROM messages WHERE chatId = :chatId AND role = 'assistant' ORDER BY id DESC LIMIT 1" +
+            ")"
+    )
+    suspend fun deleteLastAssistantMessage(chatId: Long)
 }
 
 @Database(
