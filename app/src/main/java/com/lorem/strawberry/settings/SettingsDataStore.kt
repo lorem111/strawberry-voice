@@ -6,11 +6,15 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.lorem.strawberry.tts.CartesiaVoices
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -62,21 +66,25 @@ class SettingsDataStore @Inject constructor(
         val LLM_MODEL = stringPreferencesKey("llm_model")
         val TTS_ENGINE = stringPreferencesKey("tts_engine")
         val CARTESIA_VOICE = stringPreferencesKey("cartesia_voice")
+        val SPEECH_RATE = floatPreferencesKey("speech_rate")
         val CONTINUOUS_LISTENING = booleanPreferencesKey("continuous_listening")
         val CAR_MODE = booleanPreferencesKey("car_mode")
         val GEMINI_SEARCH = booleanPreferencesKey("gemini_search")
         val BARGE_IN = booleanPreferencesKey("barge_in")
+        val COMPLETED_TURNS = intPreferencesKey("completed_turns")
+        val LAST_REVIEW_PROMPT_MS = longPreferencesKey("last_review_prompt_ms")
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
         AppSettings(
             openRouterApiKey = prefs[Keys.OPENROUTER_API_KEY] ?: "",
             googleCloudApiKey = prefs[Keys.GOOGLE_CLOUD_API_KEY] ?: "",
-            llmModel = prefs[Keys.LLM_MODEL] ?: "google/gemini-3-flash-preview",
+            llmModel = prefs[Keys.LLM_MODEL] ?: LlmModelId.GUEST_FREE,
             // Migrate users off the removed Chirp engine onto the default.
             ttsEngine = (prefs[Keys.TTS_ENGINE] ?: TtsEngineId.CARTESIA)
                 .let { if (it == "chirp") TtsEngineId.CARTESIA else it },
-            cartesiaVoice = prefs[Keys.CARTESIA_VOICE] ?: "6f84f4b8-58a2-430c-8c79-688dad597532",
+            cartesiaVoice = CartesiaVoices.resolveValid(prefs[Keys.CARTESIA_VOICE]),
+            speechRate = (prefs[Keys.SPEECH_RATE] ?: 1.0f).coerceIn(0.75f, 1.5f),
             continuousListening = prefs[Keys.CONTINUOUS_LISTENING] ?: false,
             carMode = prefs[Keys.CAR_MODE] ?: false,
             geminiSearch = prefs[Keys.GEMINI_SEARCH] ?: false,
@@ -111,6 +119,32 @@ class SettingsDataStore @Inject constructor(
     suspend fun updateCartesiaVoice(voice: String) {
         context.dataStore.edit { prefs ->
             prefs[Keys.CARTESIA_VOICE] = voice
+        }
+    }
+
+    suspend fun updateSpeechRate(rate: Float) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.SPEECH_RATE] = rate.coerceIn(0.75f, 1.5f)
+        }
+    }
+
+    suspend fun incrementCompletedTurns(): Int {
+        var next = 0
+        context.dataStore.edit { prefs ->
+            next = (prefs[Keys.COMPLETED_TURNS] ?: 0) + 1
+            prefs[Keys.COMPLETED_TURNS] = next
+        }
+        return next
+    }
+
+    suspend fun getReviewStats(): Pair<Int, Long> {
+        val prefs = context.dataStore.data.first()
+        return (prefs[Keys.COMPLETED_TURNS] ?: 0) to (prefs[Keys.LAST_REVIEW_PROMPT_MS] ?: 0L)
+    }
+
+    suspend fun markReviewPrompted(nowMs: Long = System.currentTimeMillis()) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.LAST_REVIEW_PROMPT_MS] = nowMs
         }
     }
 
