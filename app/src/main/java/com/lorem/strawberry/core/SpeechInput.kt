@@ -16,6 +16,9 @@ interface SpeechInput {
     val state: StateFlow<SpeechState>
     val partialResults: StateFlow<String>
 
+    /** Normalized mic input level in 0f..1f for reactive voice visualizers. */
+    val audioLevel: StateFlow<Float>
+
     /** Auto-restart listening after silence/no-match. */
     var continuousListening: Boolean
 

@@ -30,6 +30,9 @@ interface TtsEngine {
     /** When true, play with USAGE_VOICE_COMMUNICATION so audio routes through Bluetooth SCO. */
     var useVoiceCommunication: Boolean
 
+    /** Playback speed multiplier (e.g. 0.75f..1.5f; 1.0f = normal). */
+    var speechRate: Float
+
     fun speak(text: String)
 
     fun stop()

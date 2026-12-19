@@ -1,14 +1,14 @@
 package com.lorem.strawberry.core
 
 /**
- * One turn of conversation as sent to an LLM. [imagePath] points to a local file
- * (already imported/compressed by ImageStore); each LlmClient encodes it for its
+ * One turn of conversation as sent to an LLM. [imagePaths] are local files
+ * (already imported/compressed by ImageStore); each LlmClient encodes them for its
  * own wire format via [ImageEncoder].
  */
 data class ChatTurn(
     val role: String,          // "user" or "assistant"
     val text: String,
-    val imagePath: String? = null
+    val imagePaths: List<String> = emptyList()
 )
 
 data class EncodedImage(

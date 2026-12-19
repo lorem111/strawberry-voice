@@ -12,7 +12,7 @@ data class StoredMessage(
     val id: Long,
     val role: String,          // "user" or "assistant"
     val text: String,
-    val imagePath: String? = null
+    val imagePaths: List<String> = emptyList()
 )
 
 /**
@@ -26,9 +26,11 @@ interface ChatStore {
 
     suspend fun createChat(title: String): Long
 
-    suspend fun appendMessage(chatId: Long, role: String, text: String, imagePath: String? = null)
+    suspend fun appendMessage(chatId: Long, role: String, text: String, imagePaths: List<String> = emptyList())
 
     suspend fun getHistory(chatId: Long): List<StoredMessage>
+
+    suspend fun deleteLastAssistantMessage(chatId: Long)
 
     suspend fun deleteChat(chatId: Long)
 }
