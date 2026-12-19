@@ -1,5 +1,6 @@
 package com.lorem.strawberry.audio
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
@@ -7,6 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
+import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -30,6 +32,10 @@ class SpeechRecognizerManager @Inject constructor(
     private var speechRecognizer: SpeechRecognizer? = null
     private var retryCount = 0
     private val maxRetries = 3
+    private var consecutiveSilentRestarts = 0
+    private val maxSilentRestarts = 15
+    private var sessionSeq = 0L
+    private var lastWasSilent = false
 
     private val _state = MutableStateFlow<SpeechState>(SpeechState.Idle)
     override val state: StateFlow<SpeechState> = _state.asStateFlow()
@@ -51,11 +57,13 @@ class SpeechRecognizerManager @Inject constructor(
 
     // Track if we muted audio (to restore it)
     private var didMuteAudio: Boolean = false
+    private val unmuteSafetyRunnable = Runnable { unmuteBeep() }
 
     private val recognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
             logger.d(TAG, "onReadyForSpeech")
-            retryCount = 0 // Reset retry count on success
+            retryCount = 0
+            sessionSeq++
             _state.value = SpeechState.Listening
             _partialResults.value = ""
 
@@ -87,18 +95,21 @@ class SpeechRecognizerManager @Inject constructor(
 
         override fun onError(error: Int) {
             logger.d(TAG, "onError: $error, retryCount: $retryCount")
+            _audioLevel.value = 0f
+            // Never leave STREAM_MUSIC muted if recognition failed before onReadyForSpeech
+            unmuteBeep()
 
-            // Error 11 (ERROR_CANNOT_CHECK_SUPPORT) often resolves itself
-            // Wait a bit to see if onReadyForSpeech comes
+            // Error 11 (ERROR_SERVER_DISCONNECTED) can resolve or require a clean restart
             if (error == 11) {
-                logger.d(TAG, "Error 11, waiting to see if recognizer recovers...")
-                // Schedule a retry check - if we're not in Listening state after 200ms, retry
+                val snapSession = sessionSeq
+                logger.d(TAG, "Error 11, waiting 200ms for recognizer recovery...")
                 mainHandler.postDelayed({
-                    if (_state.value != SpeechState.Listening && retryCount < maxRetries) {
+                    if (sessionSeq != snapSession) return@postDelayed
+                    if (retryCount < maxRetries && shouldAutoRestart) {
                         retryCount++
                         logger.d(TAG, "Error 11 did not recover, retrying ($retryCount/$maxRetries)")
-                        startListeningInternal()
-                    } else if (_state.value != SpeechState.Listening) {
+                        startListeningInternal(silent = lastWasSilent)
+                    } else {
                         logger.d(TAG, "Error 11 did not recover after max retries, going to idle")
                         _state.value = SpeechState.Idle
                     }
@@ -106,48 +117,54 @@ class SpeechRecognizerManager @Inject constructor(
                 return
             }
 
-            // Other recoverable errors - go to idle without showing error
-            val isRecoverable = error == SpeechRecognizer.ERROR_NO_MATCH ||
-                    error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
-                    error == SpeechRecognizer.ERROR_CLIENT
+            // Silence/no-match errors: go to idle cleanly without showing an error card
+            val isSilence = error == SpeechRecognizer.ERROR_NO_MATCH ||
+                    error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+            if (error == SpeechRecognizer.ERROR_CLIENT) {
+                logger.d(TAG, "Client cancel/reset, going to idle")
+                _state.value = SpeechState.Idle
+                return
+            }
 
-            if (isRecoverable) {
-                logger.d(TAG, "Recoverable error, going to idle")
+            if (isSilence) {
+                logger.d(TAG, "Silence/no-match, going to idle")
                 _state.value = SpeechState.Idle
 
-                // In continuous mode, auto-restart after silence/no match (silently)
-                if (continuousListening && shouldAutoRestart) {
-                    logger.d(TAG, "Continuous mode: auto-restarting silently after recoverable error")
+                if (continuousListening && shouldAutoRestart && consecutiveSilentRestarts < maxSilentRestarts) {
+                    consecutiveSilentRestarts++
+                    val backoffMs = (350L * consecutiveSilentRestarts.coerceAtMost(6))
+                    logger.d(TAG, "Continuous mode: auto-restarting silently (#$consecutiveSilentRestarts in ${backoffMs}ms)")
                     mainHandler.postDelayed({
                         if (continuousListening && shouldAutoRestart) {
                             startListeningSilent()
                         }
-                    }, 300)
+                    }, backoffMs)
                 }
                 return
             }
 
             val message = when (error) {
-                SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Insufficient permissions"
-                SpeechRecognizer.ERROR_NETWORK -> "Network error"
-                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network timeout"
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Recognizer busy"
-                SpeechRecognizer.ERROR_SERVER -> "Server error"
-                else -> "Speech error ($error)"
+                SpeechRecognizer.ERROR_AUDIO -> "Couldn't access the microphone — please try again."
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required for voice input."
+                SpeechRecognizer.ERROR_NETWORK,
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network issue during speech recognition — please try again."
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Microphone is busy — please try again in a moment."
+                SpeechRecognizer.ERROR_SERVER -> "Speech service temporarily unavailable — please try again."
+                else -> "Couldn't hear you clearly — please try again."
             }
             _state.value = SpeechState.Error(message)
         }
 
         override fun onResults(results: Bundle?) {
             _audioLevel.value = 0f
+            consecutiveSilentRestarts = 0
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            val text = matches?.firstOrNull() ?: ""
+            val text = matches?.firstOrNull()?.trim() ?: ""
             logger.d(TAG, "onResults: $text")
             _state.value = if (text.isNotEmpty()) {
                 SpeechState.Result(text)
             } else {
-                SpeechState.Error("No speech detected")
+                SpeechState.Idle
             }
         }
 
@@ -162,7 +179,9 @@ class SpeechRecognizerManager @Inject constructor(
     override fun startListening() {
         logger.d(TAG, "startListening() called")
         retryCount = 0
-        shouldAutoRestart = true  // Re-enable auto-restart when starting
+        consecutiveSilentRestarts = 0
+        shouldAutoRestart = true
+        lastWasSilent = false
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             logger.e(TAG, "Speech recognition not available")
             _state.value = SpeechState.Error("Speech recognition not available")
@@ -178,6 +197,7 @@ class SpeechRecognizerManager @Inject constructor(
         logger.d(TAG, "startListeningSilent() called")
         retryCount = 0
         shouldAutoRestart = true
+        lastWasSilent = true
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             logger.e(TAG, "Speech recognition not available")
             _state.value = SpeechState.Error("Speech recognition not available")
@@ -204,7 +224,7 @@ class SpeechRecognizerManager @Inject constructor(
                 mainHandler.postDelayed({
                     try {
                         logger.d(TAG, "Creating new SpeechRecognizer")
-                        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context)
+                        speechRecognizer = createExternalSpeechRecognizer()
 
                         if (speechRecognizer == null) {
                             logger.e(TAG, "Failed to create SpeechRecognizer")
@@ -225,7 +245,8 @@ class SpeechRecognizerManager @Inject constructor(
                         logger.d(TAG, "speechRecognizer.startListening() called successfully")
                     } catch (e: Exception) {
                         logger.e(TAG, "Error creating/starting speech recognition", e)
-                        _state.value = SpeechState.Error("Failed to start: ${e.message}")
+                        unmuteBeep()
+                        _state.value = SpeechState.Error("Couldn't start voice listening — please try again.")
                     }
                 }, 100) // 100ms delay after destroy
             } catch (e: Exception) {
@@ -234,10 +255,49 @@ class SpeechRecognizerManager @Inject constructor(
         }
     }
 
+    /**
+     * Avoid accidentally binding to our own stub [AssistantRecognitionService] when the user
+     * selects Strawberry as the system Default Digital Assistant.
+     */
+    private fun createExternalSpeechRecognizer(): SpeechRecognizer? {
+        val externalComponent = runCatching {
+            val services = context.packageManager.queryIntentServices(
+                Intent(RecognitionService.SERVICE_INTERFACE),
+                0
+            )
+            val candidates = services
+                .mapNotNull { it.serviceInfo }
+                .filter { it.packageName != context.packageName }
+            val preferred = candidates.firstOrNull {
+                it.packageName == "com.google.android.tts" ||
+                    it.packageName == "com.google.android.as" ||
+                    it.packageName == "com.google.android.googlequicksearchbox"
+            } ?: candidates.firstOrNull()
+            preferred?.let { ComponentName(it.packageName, it.name) }
+        }.getOrNull()
+
+        return if (externalComponent != null) {
+            SpeechRecognizer.createSpeechRecognizer(context, externalComponent)
+        } else {
+            SpeechRecognizer.createSpeechRecognizer(context)
+        }
+    }
+
     override fun stopListening() {
         shouldAutoRestart = false
         _audioLevel.value = 0f
-        speechRecognizer?.stopListening()
+        mainHandler.removeCallbacksAndMessages(null)
+        unmuteBeep()
+        mainHandler.post {
+            try {
+                speechRecognizer?.cancel()
+            } catch (e: Exception) {
+                logger.w(TAG, "Error cancelling recognizer: ${e.message}")
+            }
+        }
+        if (_state.value is SpeechState.Listening) {
+            _state.value = SpeechState.Idle
+        }
     }
 
     /**
@@ -286,6 +346,8 @@ class SpeechRecognizerManager @Inject constructor(
                 audioManager.setStreamMute(AudioManager.STREAM_MUSIC, true)
             }
             didMuteAudio = true
+            mainHandler.removeCallbacks(unmuteSafetyRunnable)
+            mainHandler.postDelayed(unmuteSafetyRunnable, 1500)
             logger.d(TAG, "Muted beep sound")
         } catch (e: Exception) {
             logger.e(TAG, "Failed to mute beep", e)
@@ -297,6 +359,7 @@ class SpeechRecognizerManager @Inject constructor(
      */
     @Suppress("DEPRECATION")
     private fun unmuteBeep() {
+        mainHandler.removeCallbacks(unmuteSafetyRunnable)
         if (!didMuteAudio) return
         try {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
