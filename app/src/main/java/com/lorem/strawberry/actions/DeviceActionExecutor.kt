@@ -47,13 +47,15 @@ object VoiceActionParser {
     /** Strips partial/complete `[ACTION:...]` tags during live streaming so users never see raw tags flash. */
     fun stripForStreaming(text: String): String {
         val withoutComplete = ACTION_TAG.replace(text, "")
-        // Hide an in-progress trailing `[ACTION:...` while it is still streaming in
-        val partialIdx = withoutComplete.lastIndexOf("[ACTION:", ignoreCase = true)
-        return if (partialIdx >= 0 && withoutComplete.indexOf(']', partialIdx) == -1) {
-            withoutComplete.substring(0, partialIdx).trimEnd()
-        } else {
-            withoutComplete.trimEnd()
+        // Hide an in-progress trailing `[ACTION:...` or partial prefix like `[ACT` while streaming
+        val partialIdx = withoutComplete.lastIndexOf('[')
+        if (partialIdx >= 0 && withoutComplete.indexOf(']', partialIdx) == -1) {
+            val tail = withoutComplete.substring(partialIdx).uppercase()
+            if (tail.startsWith("[ACTION:") || "[ACTION:".startsWith(tail)) {
+                return withoutComplete.substring(0, partialIdx).trimEnd()
+            }
         }
+        return withoutComplete.trimEnd()
     }
 
     private fun parseOne(parts: List<String>): VoiceAction? {
@@ -130,13 +132,14 @@ class DeviceActionExecutor @Inject constructor(
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 context.startActivity(intent)
-                val mins = action.seconds / 60
+                val hours = action.seconds / 3600
+                val mins = (action.seconds % 3600) / 60
                 val rem = action.seconds % 60
-                val formatted = when {
-                    mins > 0 && rem > 0 -> "${mins}m ${rem}s"
-                    mins > 0 -> "${mins}m"
-                    else -> "${rem}s"
-                }
+                val formatted = buildList {
+                    if (hours > 0) add("${hours}h")
+                    if (mins > 0) add("${mins}m")
+                    if (rem > 0) add("${rem}s")
+                }.joinToString(" ").ifEmpty { "${action.seconds}s" }
                 "Timer set for $formatted"
             }
 
@@ -149,7 +152,7 @@ class DeviceActionExecutor @Inject constructor(
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 context.startActivity(intent)
-                String.format("Alarm set for %02d:%02d", action.hour, action.minute)
+                String.format(java.util.Locale.US, "Alarm set for %02d:%02d", action.hour, action.minute)
             }
 
             is VoiceAction.Navigate -> {
@@ -181,19 +184,30 @@ class DeviceActionExecutor @Inject constructor(
                 }
                 audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
                 audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
-                "Media: ${action.command}"
+                when (action.command) {
+                    "play" -> "Playing media"
+                    "pause" -> "Paused media"
+                    "next" -> "Skipped to next track"
+                    "previous" -> "Previous track"
+                    "stop" -> "Stopped media"
+                    else -> "Toggled media playback"
+                }
             }
 
             is VoiceAction.OpenApp -> {
                 val query = action.appName.lowercase().trim()
                 val pm = context.packageManager
-                val packageName = KNOWN_APPS[query] ?: pm.getInstalledApplications(0)
-                    .firstOrNull { app ->
-                        pm.getApplicationLabel(app).toString().lowercase().contains(query) &&
-                            pm.getLaunchIntentForPackage(app.packageName) != null
-                    }?.packageName
-
-                val launchIntent = packageName?.let { pm.getLaunchIntentForPackage(it) }
+                val knownIntent = KNOWN_APPS[query]?.let { pm.getLaunchIntentForPackage(it) }
+                val launchIntent = knownIntent ?: run {
+                    val launchable = pm.getInstalledApplications(0).mapNotNull { app ->
+                        val intent = pm.getLaunchIntentForPackage(app.packageName) ?: return@mapNotNull null
+                        val label = pm.getApplicationLabel(app).toString().lowercase()
+                        label to intent
+                    }
+                    launchable.firstOrNull { it.first == query }?.second
+                        ?: launchable.firstOrNull { it.first.startsWith(query) }?.second
+                        ?: launchable.firstOrNull { it.first.contains(query) }?.second
+                }
                 if (launchIntent != null) {
                     launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     context.startActivity(launchIntent)
