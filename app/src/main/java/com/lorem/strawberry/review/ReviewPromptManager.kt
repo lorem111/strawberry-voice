@@ -14,7 +14,8 @@ import javax.inject.Singleton
 
 /**
  * Quietly triggers Google Play's native 1-tap In-App Review sheet after the user
- * completes at least [MIN_TURNS_FOR_REVIEW] smooth conversations, at most once every 30 days.
+ * completes at least [MIN_TURNS_FOR_REVIEW] smooth turns without errors in the
+ * current session, at most once every 30 days.
  */
 @Singleton
 class ReviewPromptManager @Inject constructor(
@@ -31,7 +32,16 @@ class ReviewPromptManager @Inject constructor(
     private val _shouldPromptReview = MutableStateFlow(false)
     val shouldPromptReview: StateFlow<Boolean> = _shouldPromptReview.asStateFlow()
 
+    @Volatile
+    private var hadErrorThisSession = false
+
+    fun recordSessionError() {
+        hadErrorThisSession = true
+        _shouldPromptReview.value = false
+    }
+
     fun recordSuccessfulTurn() {
+        if (hadErrorThisSession) return
         appScope.launch {
             val turns = settingsDataStore.incrementCompletedTurns()
             val (_, lastPromptMs) = settingsDataStore.getReviewStats()
@@ -43,18 +53,16 @@ class ReviewPromptManager @Inject constructor(
     }
 
     fun launchIfEligible(activity: Activity) {
-        if (!_shouldPromptReview.value) return
+        if (!_shouldPromptReview.value || hadErrorThisSession || activity.isFinishing || activity.isDestroyed) return
         _shouldPromptReview.value = false
-
-        appScope.launch {
-            settingsDataStore.markReviewPrompted()
-        }
 
         try {
             val manager = ReviewManagerFactory.create(activity)
             manager.requestReviewFlow().addOnCompleteListener { task ->
-                if (task.isSuccessful) {
-                    manager.launchReviewFlow(activity, task.result)
+                if (task.isSuccessful && !activity.isFinishing && !activity.isDestroyed) {
+                    manager.launchReviewFlow(activity, task.result).addOnCompleteListener {
+                        appScope.launch { settingsDataStore.markReviewPrompted() }
+                    }
                     logger.d(TAG, "Launched Google Play in-app review flow")
                 } else {
                     logger.d(TAG, "In-app review not available: ${task.exception?.message}")
