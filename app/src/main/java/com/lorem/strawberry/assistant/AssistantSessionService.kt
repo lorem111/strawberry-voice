@@ -26,7 +26,8 @@ class AssistantSession(context: AssistantSessionService) : VoiceInteractionSessi
 
         // Launch the main assistant activity
         val intent = Intent(context, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            action = Intent.ACTION_ASSIST
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra("FROM_ASSISTANT", true)
             putExtra("AUTO_START_LISTENING", true)
         }
