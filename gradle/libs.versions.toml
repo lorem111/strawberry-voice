@@ -18,7 +18,7 @@ hiltNavigationCompose = "1.2.0"
 junit = "4.13.2"
 room = "2.6.1"
 coil = "2.6.0"
-playBilling = "7.1.1"
+playBilling = "8.0.0"
 playReview = "2.0.1"
 
 [libraries]
