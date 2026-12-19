@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -34,6 +35,7 @@ data class SubscriptionPlanOffer(
     val basePlanId: String,
     val offerToken: String?,
     val formattedPrice: String,
+    val priceAmountMicros: Long = 0L,
     val periodLabel: String
 )
 
@@ -47,15 +49,18 @@ data class BillingUiState(
     val monthlyOffer: SubscriptionPlanOffer = SubscriptionPlanOffer(
         basePlanId = BillingManager.BASE_PLAN_MONTHLY,
         offerToken = null,
-        formattedPrice = "$4.99",
+        formattedPrice = "",
+        priceAmountMicros = 0L,
         periodLabel = "/ month"
     ),
     val yearlyOffer: SubscriptionPlanOffer = SubscriptionPlanOffer(
         basePlanId = BillingManager.BASE_PLAN_YEARLY,
         offerToken = null,
-        formattedPrice = "$39.99",
+        formattedPrice = "",
+        priceAmountMicros = 0L,
         periodLabel = "/ year"
     ),
+    val yearlySavingsPercent: Int? = null,
     val error: String? = null,
     val statusMessage: String? = null
 )
@@ -64,6 +69,7 @@ data class BillingUiState(
 class BillingManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val secureStorage: SecureStorage,
+    private val authService: AuthService,
     private val logger: AppLogger,
     private val appScope: CoroutineScope
 ) : PurchasesUpdatedListener {
@@ -77,8 +83,6 @@ class BillingManager @Inject constructor(
             "https://play.google.com/store/account/subscriptions?sku=$PRODUCT_ID_PRO&package=com.lorem.strawberry"
     }
 
-    private val authService = AuthService()
-
     private val _uiState = MutableStateFlow(
         BillingUiState(
             isPro = secureStorage.isPro,
@@ -89,6 +93,7 @@ class BillingManager @Inject constructor(
 
     private var proProductDetails: ProductDetails? = null
     private var isConnecting = false
+    private var pendingRestoreAfterConnect = false
 
     private val billingClient: BillingClient = BillingClient.newBuilder(context)
         .setListener(this)
@@ -97,6 +102,7 @@ class BillingManager @Inject constructor(
                 .enableOneTimeProducts()
                 .build()
         )
+        .enableAutoServiceReconnection()
         .build()
 
     init {
@@ -130,11 +136,16 @@ class BillingManager @Inject constructor(
                 if (result.responseCode == BillingClient.BillingResponseCode.OK) {
                     logger.d(TAG, "Google Play Billing connected")
                     _uiState.update { it.copy(isConnected = true, isLoading = false) }
+                    val shouldRestore = pendingRestoreAfterConnect
+                    pendingRestoreAfterConnect = false
                     appScope.launch {
                         queryProProducts()
-                        if (secureStorage.isSignedIn) syncActivePurchases(silent = true)
+                        if (secureStorage.isSignedIn) {
+                            syncActivePurchases(silent = !shouldRestore)
+                        }
                     }
                 } else {
+                    pendingRestoreAfterConnect = false
                     logger.w(TAG, "Billing setup failed (${result.responseCode}): ${result.debugMessage}")
                     _uiState.update {
                         it.copy(
@@ -181,13 +192,28 @@ class BillingManager @Inject constructor(
         }
 
         val offers = details.subscriptionOfferDetails.orEmpty()
-        val monthlyOfferDetails = offers.firstOrNull { it.basePlanId == BASE_PLAN_MONTHLY }
-        val yearlyOfferDetails = offers.firstOrNull { it.basePlanId == BASE_PLAN_YEARLY }
+        // Prefer standard base-plan offer (offerId == null) if multiple promotional offers exist
+        val monthlyOfferDetails = offers.firstOrNull { it.basePlanId == BASE_PLAN_MONTHLY && it.offerId == null }
+            ?: offers.firstOrNull { it.basePlanId == BASE_PLAN_MONTHLY }
+        val yearlyOfferDetails = offers.firstOrNull { it.basePlanId == BASE_PLAN_YEARLY && it.offerId == null }
+            ?: offers.firstOrNull { it.basePlanId == BASE_PLAN_YEARLY }
 
-        val monthlyPrice = monthlyOfferDetails?.pricingPhases?.pricingPhaseList?.lastOrNull()?.formattedPrice ?: "$4.99"
-        val yearlyPrice = yearlyOfferDetails?.pricingPhases?.pricingPhaseList?.lastOrNull()?.formattedPrice ?: "$39.99"
+        val monthlyPhase = monthlyOfferDetails?.pricingPhases?.pricingPhaseList?.lastOrNull()
+        val yearlyPhase = yearlyOfferDetails?.pricingPhases?.pricingPhaseList?.lastOrNull()
 
-        logger.d(TAG, "Loaded Play subscription offers: monthly=$monthlyPrice, yearly=$yearlyPrice")
+        val monthlyMicros = monthlyPhase?.priceAmountMicros ?: 0L
+        val yearlyMicros = yearlyPhase?.priceAmountMicros ?: 0L
+        val savingsPct = if (monthlyMicros > 0L && yearlyMicros > 0L) {
+            val annualized = monthlyMicros * 12L
+            if (annualized > yearlyMicros) {
+                (((annualized - yearlyMicros) * 100.0) / annualized).toInt().takeIf { it in 5..90 }
+            } else null
+        } else null
+
+        logger.d(
+            TAG,
+            "Loaded Play subscription offers: monthly=${monthlyPhase?.formattedPrice}, yearly=${yearlyPhase?.formattedPrice}"
+        )
 
         _uiState.update { state ->
             state.copy(
@@ -195,15 +221,18 @@ class BillingManager @Inject constructor(
                 monthlyOffer = SubscriptionPlanOffer(
                     basePlanId = BASE_PLAN_MONTHLY,
                     offerToken = monthlyOfferDetails?.offerToken,
-                    formattedPrice = monthlyPrice,
+                    formattedPrice = monthlyPhase?.formattedPrice ?: "",
+                    priceAmountMicros = monthlyMicros,
                     periodLabel = "/ month"
                 ),
                 yearlyOffer = SubscriptionPlanOffer(
                     basePlanId = BASE_PLAN_YEARLY,
                     offerToken = yearlyOfferDetails?.offerToken,
-                    formattedPrice = yearlyPrice,
+                    formattedPrice = yearlyPhase?.formattedPrice ?: "",
+                    priceAmountMicros = yearlyMicros,
                     periodLabel = "/ year"
-                )
+                ),
+                yearlySavingsPercent = savingsPct
             )
         }
     }
@@ -230,7 +259,7 @@ class BillingManager @Inject constructor(
             appScope.launch { queryProProducts() }
             _uiState.update {
                 it.copy(
-                    error = "Strawberry Pro plans are finishing activation in Google Play — please try again shortly."
+                    error = "Subscription plans aren't available right now — please try again shortly."
                 )
             }
             return
@@ -243,17 +272,18 @@ class BillingManager @Inject constructor(
             .setOfferToken(offerToken)
             .build()
 
-        val flowParams = BillingFlowParams.newBuilder()
+        val flowBuilder = BillingFlowParams.newBuilder()
             .setProductDetailsParamsList(listOf(productParams))
-            .build()
 
-        val result = billingClient.launchBillingFlow(activity, flowParams)
+        obfuscatedAccountId()?.let { flowBuilder.setObfuscatedAccountId(it) }
+
+        val result = billingClient.launchBillingFlow(activity, flowBuilder.build())
         if (result.responseCode != BillingClient.BillingResponseCode.OK) {
             logger.w(TAG, "launchBillingFlow failed (${result.responseCode}): ${result.debugMessage}")
             _uiState.update {
                 it.copy(
                     isPurchasing = false,
-                    error = "Could not open Google Play checkout: ${result.debugMessage.ifBlank { "please try again" }}"
+                    error = "Couldn't open Google Play checkout. Please try again."
                 )
             }
         }
@@ -284,7 +314,7 @@ class BillingManager @Inject constructor(
                 _uiState.update {
                     it.copy(
                         isPurchasing = false,
-                        error = "Purchase could not be completed (${billingResult.responseCode})."
+                        error = "Purchase couldn't be completed. Please try again."
                     )
                 }
             }
@@ -297,8 +327,9 @@ class BillingManager @Inject constructor(
             return
         }
         if (!billingClient.isReady) {
+            pendingRestoreAfterConnect = true
             initialize()
-            _uiState.update { it.copy(statusMessage = "Connecting to Google Play…") }
+            _uiState.update { it.copy(statusMessage = "Connecting to Google Play…", error = null) }
             return
         }
         appScope.launch { syncActivePurchases(silent = false) }
@@ -306,6 +337,7 @@ class BillingManager @Inject constructor(
 
     suspend fun syncActivePurchases(silent: Boolean) {
         if (!billingClient.isReady) return
+        val generation = secureStorage.currentAuthGeneration
         if (!silent) {
             _uiState.update { it.copy(isPurchasing = true, error = null, statusMessage = null) }
         }
@@ -318,7 +350,7 @@ class BillingManager @Inject constructor(
             logger.w(TAG, "queryPurchasesAsync failed: ${result.billingResult.debugMessage}")
             if (!silent) {
                 _uiState.update {
-                    it.copy(isPurchasing = false, error = "Could not check Google Play purchases.")
+                    it.copy(isPurchasing = false, error = "Couldn't check Google Play purchases right now.")
                 }
             }
             return
@@ -330,6 +362,10 @@ class BillingManager @Inject constructor(
         }
 
         if (proPurchases.isEmpty()) {
+            // Downgrade expired/cancelled Play subscriptions on client (unless admin pro flag is set)
+            if (secureStorage.isSignedIn && !secureStorage.hasFeatureFlag(SecureStorage.FLAG_PRO)) {
+                secureStorage.saveProStatus(isPro = false, proExpiresAt = null, expectedGeneration = generation)
+            }
             if (!silent) {
                 _uiState.update {
                     it.copy(
@@ -359,28 +395,22 @@ class BillingManager @Inject constructor(
             return
         }
 
-        // Acknowledge with Google Play so the purchase isn't auto-refunded after 3 days
-        if (!purchase.isAcknowledged) {
-            val ackParams = AcknowledgePurchaseParams.newBuilder()
-                .setPurchaseToken(purchase.purchaseToken)
-                .build()
-            val ackResult = billingClient.acknowledgePurchase(ackParams)
-            if (ackResult.responseCode != BillingClient.BillingResponseCode.OK) {
-                logger.w(TAG, "acknowledgePurchase failed: ${ackResult.debugMessage}")
-            }
-        }
-
+        val generation = secureStorage.currentAuthGeneration
         val sessionToken = secureStorage.sessionToken
         if (sessionToken.isNullOrBlank()) {
-            _uiState.update {
-                it.copy(
-                    isPurchasing = false,
-                    error = "Please sign in with Google to link your subscription."
-                )
+            if (!silent) {
+                _uiState.update {
+                    it.copy(
+                        isPurchasing = false,
+                        error = "Please sign in with Google to link your subscription."
+                    )
+                }
             }
             return
         }
 
+        // Verify with our backend BEFORE acknowledging with Google Play so the
+        // 3-day auto-refund safety net stays intact if verification transiently fails.
         val productId = purchase.products.firstOrNull() ?: PRODUCT_ID_PRO
         authService.verifyPurchase(
             sessionToken = sessionToken,
@@ -389,19 +419,30 @@ class BillingManager @Inject constructor(
         ).fold(
             onSuccess = { resp ->
                 if (resp.success && resp.tier == "pro") {
+                    if (!purchase.isAcknowledged) {
+                        val ackParams = AcknowledgePurchaseParams.newBuilder()
+                            .setPurchaseToken(purchase.purchaseToken)
+                            .build()
+                        val ackResult = billingClient.acknowledgePurchase(ackParams)
+                        if (ackResult.responseCode != BillingClient.BillingResponseCode.OK) {
+                            logger.w(TAG, "acknowledgePurchase failed: ${ackResult.debugMessage}")
+                        }
+                    }
+
                     secureStorage.saveProStatus(
                         isPro = true,
                         proExpiresAt = resp.proExpiresAt,
                         openRouterKey = resp.openRouterKey,
                         cartesiaToken = resp.cartesiaToken,
                         cartesiaExpiresAt = resp.cartesiaExpiresAt,
-                        featureFlags = resp.featureFlags
+                        featureFlags = resp.featureFlags,
+                        expectedGeneration = generation
                     )
                     logger.i(TAG, "Strawberry Pro verified and unlocked!")
                     _uiState.update {
                         it.copy(
                             isPurchasing = false,
-                            isPro = true,
+                            isPro = secureStorage.isPro,
                             proExpiresAt = resp.proExpiresAt,
                             error = null,
                             statusMessage = if (silent) null else "Welcome to Strawberry Pro!"
@@ -409,10 +450,14 @@ class BillingManager @Inject constructor(
                     }
                 } else {
                     logger.w(TAG, "Server purchase verification returned non-pro: ${resp.error}")
+                    if (!secureStorage.hasFeatureFlag(SecureStorage.FLAG_PRO)) {
+                        secureStorage.saveProStatus(isPro = false, proExpiresAt = null, expectedGeneration = generation)
+                    }
                     _uiState.update {
                         it.copy(
                             isPurchasing = false,
-                            error = if (silent) null else (resp.error ?: "Subscription could not be verified yet.")
+                            isPro = secureStorage.isPro,
+                            error = if (silent) null else "Subscription couldn't be verified yet. Please tap Restore Purchases shortly."
                         )
                     }
                 }
@@ -427,6 +472,16 @@ class BillingManager @Inject constructor(
                 }
             }
         )
+    }
+
+    private fun obfuscatedAccountId(): String? {
+        val email = secureStorage.userEmail?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256").digest(email.toByteArray())
+            digest.joinToString("") { "%02x".format(it) }.take(64)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun clearMessages() {

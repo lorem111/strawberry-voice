@@ -23,10 +23,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 
 private val PRO_BENEFITS = listOf(
-    "Natural HD streaming voices (all voices unlocked)",
+    "Higher monthly HD streaming voice allowance",
     "Faster, smarter flagship AI responses",
-    "Priority access to upcoming voice features",
-    "Generous monthly usage allowance (thousands of turns)"
+    "Priority access to new voice features",
+    "Generous monthly usage (thousands of turns)"
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -87,9 +87,9 @@ fun PaywallScreen(
 
             Text(
                 text = if (state.isPro) {
-                    "All HD voices, pro models, and live web search are unlocked."
+                    "Your Strawberry Pro membership is active on this account."
                 } else {
-                    "Unlock natural HD voice, frontier AI models & live web search."
+                    "Unlock higher HD voice limits and faster flagship AI responses."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -149,27 +149,46 @@ fun PaywallScreen(
                     Text("Manage Subscription in Google Play")
                 }
             } else {
-                // Yearly plan card
-                PlanOptionCard(
-                    title = "Yearly",
-                    price = "${state.yearlyOffer.formattedPrice} ${state.yearlyOffer.periodLabel}",
-                    subtitle = "Best value — just $3.33/mo",
-                    badge = "SAVE 33%",
-                    selected = selectedPlan == BillingManager.BASE_PLAN_YEARLY,
-                    onClick = { selectedPlan = BillingManager.BASE_PLAN_YEARLY }
-                )
+                val hasYearly = !state.yearlyOffer.offerToken.isNullOrBlank()
+                val hasMonthly = !state.monthlyOffer.offerToken.isNullOrBlank()
 
-                Spacer(modifier = Modifier.height(12.dp))
+                LaunchedEffect(hasYearly, hasMonthly) {
+                    if (selectedPlan == BillingManager.BASE_PLAN_YEARLY && !hasYearly && hasMonthly) {
+                        selectedPlan = BillingManager.BASE_PLAN_MONTHLY
+                    }
+                }
 
-                // Monthly plan card
-                PlanOptionCard(
-                    title = "Monthly",
-                    price = "${state.monthlyOffer.formattedPrice} ${state.monthlyOffer.periodLabel}",
-                    subtitle = "Flexible monthly billing",
-                    badge = null,
-                    selected = selectedPlan == BillingManager.BASE_PLAN_MONTHLY,
-                    onClick = { selectedPlan = BillingManager.BASE_PLAN_MONTHLY }
-                )
+                if (hasYearly) {
+                    PlanOptionCard(
+                        title = "Yearly",
+                        price = "${state.yearlyOffer.formattedPrice} ${state.yearlyOffer.periodLabel}".trim(),
+                        subtitle = "Best value — billed annually",
+                        badge = state.yearlySavingsPercent?.let { "SAVE $it%" },
+                        selected = selectedPlan == BillingManager.BASE_PLAN_YEARLY,
+                        onClick = { selectedPlan = BillingManager.BASE_PLAN_YEARLY }
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                }
+
+                if (hasMonthly) {
+                    PlanOptionCard(
+                        title = "Monthly",
+                        price = "${state.monthlyOffer.formattedPrice} ${state.monthlyOffer.periodLabel}".trim(),
+                        subtitle = "Flexible monthly billing",
+                        badge = null,
+                        selected = selectedPlan == BillingManager.BASE_PLAN_MONTHLY,
+                        onClick = { selectedPlan = BillingManager.BASE_PLAN_MONTHLY }
+                    )
+                }
+
+                if (!hasYearly && !hasMonthly) {
+                    Text(
+                        text = if (state.isLoading) "Loading subscription plans…" else "Subscription plans are currently unavailable.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(24.dp))
 
@@ -181,7 +200,7 @@ fun PaywallScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                } else {
+                } else if (hasYearly || hasMonthly) {
                     Button(
                         onClick = {
                             if (!isSignedIn) {
