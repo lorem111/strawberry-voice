@@ -9,8 +9,11 @@ import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.request.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import javax.inject.Inject
+import javax.inject.Singleton
 
 @Serializable
 data class AuthRequest(
@@ -81,7 +84,8 @@ data class CartesiaTokenResponse(
     val error: String? = null               // "over_cap" | "blocked" | "no_user" | ...
 )
 
-class AuthService {
+@Singleton
+class AuthService @Inject constructor() {
     private val client = HttpClient(OkHttp) {
         install(ContentNegotiation) {
             json(Json {
@@ -109,6 +113,8 @@ class AuthService {
             } else {
                 Result.failure(Exception(guestResponse.error ?: "Could not start Guest Mode"))
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -128,6 +134,8 @@ class AuthService {
             } else {
                 Result.failure(Exception(authResponse.error ?: "Authentication failed"))
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -149,6 +157,8 @@ class AuthService {
                 setBody("{}")
             }
             Result.success(response.body())
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -166,6 +176,8 @@ class AuthService {
                 setBody(VerifyPurchaseRequest(purchaseToken = purchaseToken, productId = productId))
             }
             Result.success(response.body())
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }

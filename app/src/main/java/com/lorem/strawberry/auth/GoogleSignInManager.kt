@@ -6,12 +6,17 @@ import android.util.Log
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInClient
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
 import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.lorem.strawberry.BuildConfig
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
 private const val TAG = "GoogleSignInManager"
+
+/** Thrown when the user dismisses or backs out of the Google account picker. */
+class SignInCancelledException : Exception("Sign-in cancelled")
 
 class GoogleSignInManager(context: Context) {
 
@@ -24,39 +29,44 @@ class GoogleSignInManager(context: Context) {
             .build()
 
         googleSignInClient = GoogleSignIn.getClient(context, gso)
-        Log.d(TAG, "GoogleSignInManager initialized with client ID: ${BuildConfig.GOOGLE_WEB_CLIENT_ID.take(20)}...")
     }
 
     fun getSignInIntent(): Intent {
-        Log.d(TAG, "Getting sign-in intent...")
         return googleSignInClient.signInIntent
     }
 
     fun handleSignInResult(data: Intent?): Result<String> {
-        Log.d(TAG, "Handling sign-in result...")
         return try {
             val task = GoogleSignIn.getSignedInAccountFromIntent(data)
             val account = task.getResult(ApiException::class.java)
             val idToken = account?.idToken
 
             if (idToken != null) {
-                Log.d(TAG, "Got ID token: ${idToken.take(20)}...")
                 Result.success(idToken)
             } else {
-                Log.e(TAG, "ID token is null")
-                Result.failure(Exception("Failed to get ID token"))
+                Log.e(TAG, "Google sign-in returned null ID token")
+                Result.failure(Exception("Could not verify your Google account. Please try again."))
             }
         } catch (e: ApiException) {
-            Log.e(TAG, "Sign-in failed with code ${e.statusCode}: ${e.message}", e)
-            Result.failure(Exception("Sign-in failed: ${e.statusCode} - ${e.message}"))
+            val isCancel = e.statusCode == GoogleSignInStatusCodes.SIGN_IN_CANCELLED ||
+                e.statusCode == CommonStatusCodes.CANCELED
+            if (isCancel) {
+                Log.d(TAG, "User cancelled Google account picker")
+                Result.failure(SignInCancelledException())
+            } else {
+                Log.e(TAG, "Google sign-in failed with status code ${e.statusCode}")
+                val friendly = when (e.statusCode) {
+                    CommonStatusCodes.NETWORK_ERROR -> "Network error — please check your connection and try again."
+                    else -> "Couldn't sign in with Google. Please try again."
+                }
+                Result.failure(Exception(friendly))
+            }
         }
     }
 
     /**
      * Silently obtain a fresh ID token for the already-signed-in Google account,
-     * without showing UI. Used to bootstrap a session token for users who signed
-     * in before session tokens existed. Fails if no account is cached or Google
-     * requires interactive re-consent.
+     * without showing UI.
      */
     suspend fun silentSignIn(): Result<String> = suspendCancellableCoroutine { cont ->
         googleSignInClient.silentSignIn().addOnCompleteListener { task ->
@@ -64,13 +74,13 @@ class GoogleSignInManager(context: Context) {
                 val account = task.getResult(ApiException::class.java)
                 val idToken = account?.idToken
                 if (idToken != null) {
-                    cont.resume(Result.success(idToken))
+                    if (cont.isActive) cont.resume(Result.success(idToken))
                 } else {
-                    cont.resume(Result.failure(Exception("Silent sign-in returned no ID token")))
+                    if (cont.isActive) cont.resume(Result.failure(Exception("Silent sign-in returned no ID token")))
                 }
             } catch (e: Exception) {
-                Log.d(TAG, "Silent sign-in failed: ${e.message}")
-                cont.resume(Result.failure(e))
+                Log.d(TAG, "Silent sign-in unavailable")
+                if (cont.isActive) cont.resume(Result.failure(e))
             }
         }
     }

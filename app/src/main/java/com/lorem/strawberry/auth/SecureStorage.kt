@@ -2,36 +2,75 @@ package com.lorem.strawberry.auth
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import java.security.KeyStore
+import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
  * Secure storage for sensitive API keys using EncryptedSharedPreferences.
- * Keys are encrypted using Android Keystore.
+ * Keys are encrypted using Android Keystore, with self-healing recovery if
+ * keystore material is invalidated (e.g. after device transfer or OS upgrade).
  */
 @Singleton
 class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
 
-    private val masterKey = MasterKey.Builder(context)
-        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-        .build()
+    private val securePrefs: SharedPreferences = createOrRecoverPrefs(context)
 
-    private val securePrefs: SharedPreferences = EncryptedSharedPreferences.create(
-        context,
-        "strawberry_secure_prefs",
-        masterKey,
-        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-    )
+    /** Monotonically increasing counter incremented on every sign-in / sign-out transition. */
+    private val authGeneration = AtomicLong(0L)
+    val currentAuthGeneration: Long
+        get() = authGeneration.get()
+
+    private fun createEncryptedPrefs(context: Context): SharedPreferences {
+        val masterKey = MasterKey.Builder(context)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        return EncryptedSharedPreferences.create(
+            context,
+            PREFS_FILE_NAME,
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+    }
+
+    private fun createOrRecoverPrefs(context: Context): SharedPreferences {
+        return try {
+            createEncryptedPrefs(context)
+        } catch (firstError: Exception) {
+            Log.w(TAG, "EncryptedSharedPreferences corrupted or keystore invalidated; resetting cleanly", firstError)
+            runCatching { context.deleteSharedPreferences(PREFS_FILE_NAME) }
+            runCatching {
+                val ks = KeyStore.getInstance("AndroidKeyStore")
+                ks.load(null)
+                if (ks.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
+                    ks.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+                }
+            }
+            try {
+                createEncryptedPrefs(context)
+            } catch (secondError: Exception) {
+                // Absolute last-resort fallback so a broken vendor keystore never causes an infinite crash loop
+                Log.e(TAG, "Android Keystore unavailable; falling back to private SharedPreferences", secondError)
+                context.getSharedPreferences("${PREFS_FILE_NAME}_fallback", Context.MODE_PRIVATE)
+            }
+        }
+    }
 
     companion object {
+        private const val TAG = "SecureStorage"
+        private const val PREFS_FILE_NAME = "strawberry_secure_prefs"
+
         private const val KEY_OPENROUTER_API_KEY = "openrouter_api_key"
         private const val KEY_CARTESIA_TOKEN = "cartesia_token"
         private const val KEY_CARTESIA_EXPIRES_AT = "cartesia_expires_at"
@@ -81,12 +120,13 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
     /** [cartesiaExpiresAt] parsed to epoch millis, or null if unset/unparseable. */
     val cartesiaExpiresAtMs: Long?
         get() = cartesiaExpiresAt?.let {
-            try { java.time.Instant.parse(it).toEpochMilli() } catch (_: Exception) { null }
+            try { Instant.parse(it).toEpochMilli() } catch (_: Exception) { null }
         }
 
     /** Write the Cartesia token and its expiry in a single commit so a reader never
      * observes a new token paired with an old expiry (or vice versa). */
-    fun setCartesiaCredentials(token: String?, expiresAt: String?) {
+    fun setCartesiaCredentials(token: String?, expiresAt: String?, expectedGeneration: Long? = null) {
+        if (expectedGeneration != null && authGeneration.get() != expectedGeneration) return
         securePrefs.edit()
             .putString(KEY_CARTESIA_TOKEN, token)
             .putString(KEY_CARTESIA_EXPIRES_AT, expiresAt)
@@ -129,7 +169,16 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
         set(value) = securePrefs.edit().putBoolean(KEY_IS_GUEST, value).apply()
 
     var isPro: Boolean
-        get() = isSignedIn && (securePrefs.getBoolean(KEY_IS_PRO, false) || hasFeatureFlag(FLAG_PRO))
+        get() {
+            if (!isSignedIn) return false
+            if (hasFeatureFlag(FLAG_PRO)) return true
+            if (!securePrefs.getBoolean(KEY_IS_PRO, false)) return false
+            val expMs = proExpiresAt?.let {
+                try { Instant.parse(it).toEpochMilli() } catch (_: Exception) { null }
+            }
+            // If an expiry timestamp exists and is in the past, treat Pro as lapsed
+            return expMs == null || expMs > System.currentTimeMillis()
+        }
         set(value) = securePrefs.edit().putBoolean(KEY_IS_PRO, value).apply()
 
     var proExpiresAt: String?
@@ -142,8 +191,10 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
         openRouterKey: String? = null,
         cartesiaToken: String? = null,
         cartesiaExpiresAt: String? = null,
-        featureFlags: List<String>? = null
+        featureFlags: List<String>? = null,
+        expectedGeneration: Long? = null
     ) {
+        if (expectedGeneration != null && authGeneration.get() != expectedGeneration) return
         val editor = securePrefs.edit()
             .putBoolean(KEY_IS_PRO, isPro)
             .putString(KEY_PRO_EXPIRES_AT, proExpiresAt)
@@ -169,39 +220,71 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
         return created
     }
 
-    fun saveGuestCredentials(openRouterKey: String) {
+    /**
+     * Save free Guest Mode credentials. Refuses to overwrite an active signed-in session
+     * or a stale auth generation (prevents late in-flight guest calls from signing the user out).
+     */
+    fun saveGuestCredentials(openRouterKey: String, expectedGeneration: Long? = null): Boolean {
+        if (openRouterKey.isBlank()) return false
+        if (isSignedIn) return false
+        if (expectedGeneration != null && authGeneration.get() != expectedGeneration) return false
         securePrefs.edit()
             .putString(KEY_OPENROUTER_API_KEY, openRouterKey)
             .putBoolean(KEY_IS_GUEST, true)
             .putBoolean(KEY_IS_SIGNED_IN, false)
             .apply()
+        return true
     }
 
-    fun saveAuthResponse(response: AuthResponse) {
-        openRouterApiKey = response.openRouterKey
-        // sessionToken may be absent on a failed Cartesia mint; only overwrite when present
-        // so a partial re-auth never wipes an existing valid session.
-        response.sessionToken?.let { sessionToken = it }
-        setCartesiaCredentials(response.cartesiaToken, response.cartesiaExpiresAt)
-        googleCloudApiKey = response.googleCloudKey
-        featureFlags = response.featureFlags?.toSet() ?: emptySet()
-        response.user?.let { user ->
-            userEmail = user.email
-            userName = user.name
-            userPicture = user.picture
+    /**
+     * Atomically writes the authenticated session in a single editor commit.
+     * Returns false without modifying storage if [response.openRouterKey] is missing.
+     */
+    fun saveAuthResponse(response: AuthResponse): Boolean {
+        val apiKey = response.openRouterKey
+        if (apiKey.isNullOrBlank()) {
+            Log.e(TAG, "Refusing to save auth response with missing API key")
+            return false
         }
-        isGuest = false
-        isSignedIn = true
-        isPro = response.tier == "pro" || (response.featureFlags?.contains(FLAG_PRO) == true)
-        proExpiresAt = response.proExpiresAt
+        authGeneration.incrementAndGet()
+        val editor = securePrefs.edit()
+            .putString(KEY_OPENROUTER_API_KEY, apiKey)
+            .putString(KEY_CARTESIA_TOKEN, response.cartesiaToken)
+            .putString(KEY_CARTESIA_EXPIRES_AT, response.cartesiaExpiresAt)
+            .putString(KEY_GOOGLE_CLOUD_API_KEY, response.googleCloudKey)
+            .putStringSet(KEY_FEATURE_FLAGS, response.featureFlags?.toSet() ?: emptySet())
+            .putBoolean(KEY_IS_GUEST, false)
+            .putBoolean(KEY_IS_SIGNED_IN, true)
+            .putBoolean(
+                KEY_IS_PRO,
+                response.tier == "pro" || (response.featureFlags?.contains(FLAG_PRO) == true)
+            )
+            .putString(KEY_PRO_EXPIRES_AT, response.proExpiresAt)
+
+        // sessionToken may be absent on a partial re-auth; only overwrite when present
+        response.sessionToken?.takeIf { it.isNotBlank() }?.let {
+            editor.putString(KEY_SESSION_TOKEN, it)
+        }
+        response.user?.let { user ->
+            editor.putString(KEY_USER_EMAIL, user.email)
+            editor.putString(KEY_USER_NAME, user.name)
+            editor.putString(KEY_USER_PICTURE, user.picture)
+        }
+        editor.apply()
+        return true
     }
 
     fun clearAll(keepInstallId: Boolean = true) {
+        authGeneration.incrementAndGet()
         val preservedInstallId = if (keepInstallId) securePrefs.getString(KEY_INSTALL_ID, null) else null
-        securePrefs.edit().clear().apply()
+        val editor = securePrefs.edit().clear()
         if (preservedInstallId != null) {
-            securePrefs.edit().putString(KEY_INSTALL_ID, preservedInstallId).apply()
+            editor.putString(KEY_INSTALL_ID, preservedInstallId)
         }
+        // Explicitly write is_signed_in=false so EncryptedSharedPreferences always notifies listeners
+        editor.putBoolean(KEY_IS_SIGNED_IN, false)
+        editor.putBoolean(KEY_IS_GUEST, false)
+        editor.apply()
     }
 
     /** True when the user has completed Google Sign-In and has an API key. */

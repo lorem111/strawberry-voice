@@ -24,15 +24,19 @@ import javax.inject.Singleton
 @Singleton
 class CartesiaTokenProvider @Inject constructor(
     private val secureStorage: SecureStorage,
+    private val authService: AuthService,
     private val logger: AppLogger
 ) {
-    private val authService = AuthService()
     private val mutex = Mutex()
+    private var blockedUntilMs: Long = 0L
+    private var blockedGeneration: Long = -1L
 
     companion object {
         private const val TAG = "CartesiaToken"
         // Refresh this far before actual expiry so a request never races the deadline.
         private const val EXPIRY_BUFFER_MS = 60_000L
+        // Avoid spamming the auth server on every sentence after over_cap / blocked
+        private const val REFUSAL_COOLDOWN_MS = 120_000L
     }
 
     /** Stored token if it is valid for at least [bufferMs] more; else null. */
@@ -48,10 +52,20 @@ class CartesiaTokenProvider @Inject constructor(
      * Returns null when none can be obtained (not signed in, over cap, refresh failed).
      */
     suspend fun getToken(invalidToken: String? = null): String? {
+        val generation = secureStorage.currentAuthGeneration
+        if (blockedGeneration == generation && System.currentTimeMillis() < blockedUntilMs) {
+            return null
+        }
+
         // Fast path only for non-forced fetches.
         if (invalidToken == null) tokenValidFor(EXPIRY_BUFFER_MS)?.let { return it }
 
         return mutex.withLock {
+            val lockedGen = secureStorage.currentAuthGeneration
+            if (blockedGeneration == lockedGen && System.currentTimeMillis() < blockedUntilMs) {
+                return@withLock null
+            }
+
             // Coalesce: another coroutine may have already refreshed while we waited.
             // Accept the stored token if it's fresh and isn't the one that just failed.
             val fresh = tokenValidFor(EXPIRY_BUFFER_MS)
@@ -67,18 +81,22 @@ class CartesiaTokenProvider @Inject constructor(
                 onSuccess = { resp ->
                     when {
                         resp.success && resp.cartesiaToken != null && isParseableExpiry(resp.cartesiaExpiresAt) -> {
-                            secureStorage.setCartesiaCredentials(resp.cartesiaToken, resp.cartesiaExpiresAt)
+                            secureStorage.setCartesiaCredentials(
+                                resp.cartesiaToken,
+                                resp.cartesiaExpiresAt,
+                                expectedGeneration = lockedGen
+                            )
                             logger.d(TAG, "Refreshed Cartesia token (usage ${resp.usage}/${resp.cap})")
                             resp.cartesiaToken
                         }
                         resp.error == "over_cap" || resp.error == "blocked" -> {
                             logger.w(TAG, "Cartesia refused: ${resp.error} (usage ${resp.usage}/${resp.cap})")
-                            secureStorage.setCartesiaCredentials(null, null)
+                            blockedGeneration = lockedGen
+                            blockedUntilMs = System.currentTimeMillis() + REFUSAL_COOLDOWN_MS
+                            secureStorage.setCartesiaCredentials(null, null, expectedGeneration = lockedGen)
                             null
                         }
                         else -> {
-                            // Malformed success (missing/unparseable expiry) or an
-                            // unexpected error — don't poison storage, report unavailable.
                             logger.w(TAG, "Cartesia refresh not granted: ${resp.error}")
                             null
                         }
@@ -86,8 +104,6 @@ class CartesiaTokenProvider @Inject constructor(
                 },
                 onFailure = { ex ->
                     logger.e(TAG, "Cartesia refresh failed", ex)
-                    // Network blip: fall back to a still-valid token ONLY for a
-                    // proactive fetch. After a 401 the stored token is known bad.
                     if (invalidToken == null) tokenValidFor(0) else null
                 }
             )

@@ -22,6 +22,7 @@ private const val TAG = "SignInScreen"
 @Composable
 fun SignInScreen(
     secureStorage: SecureStorage,
+    authService: AuthService,
     onSignInComplete: () -> Unit,
     onContinueAsGuest: () -> Unit
 ) {
@@ -29,7 +30,6 @@ fun SignInScreen(
     val scope = rememberCoroutineScope()
 
     val googleSignInManager = remember { GoogleSignInManager(context) }
-    val authService = remember { AuthService() }
 
     var isLoading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -49,31 +49,37 @@ fun SignInScreen(
                         val authResult = authService.authenticate(idToken)
                         authResult.fold(
                             onSuccess = { response ->
-                                Log.d(TAG, "Auth successful, saving credentials...")
-                                secureStorage.saveAuthResponse(response)
-                                // Set email + session for usage logging immediately
-                                UsageLogger.setUserEmail(response.user?.email)
-                                UsageLogger.setSessionToken(secureStorage.sessionToken)
-                                isLoading = false
-                                onSignInComplete()
+                                if (secureStorage.saveAuthResponse(response)) {
+                                    UsageLogger.setUserEmail(response.user?.email)
+                                    UsageLogger.setSessionToken(secureStorage.sessionToken)
+                                    isLoading = false
+                                    onSignInComplete()
+                                } else {
+                                    error = "Sign-in succeeded, but your account couldn't be initialized. Please try again."
+                                    isLoading = false
+                                }
                             },
                             onFailure = { e ->
                                 Log.e(TAG, "Auth server error: ${e.message}", e)
-                                error = "Could not complete sign-in: ${e.message}"
+                                error = "Couldn't complete sign-in. Please check your connection and try again."
                                 isLoading = false
                             }
                         )
                     } catch (e: Exception) {
                         Log.e(TAG, "Auth request failed: ${e.message}", e)
-                        error = "Sign-in request failed: ${e.message}"
+                        error = "Couldn't complete sign-in. Please try again."
                         isLoading = false
                     }
                 }
             },
             onFailure = { e ->
-                Log.e(TAG, "Google sign-in failed: ${e.message}", e)
-                error = "Google sign-in cancelled or failed: ${e.message}"
                 isLoading = false
+                if (e is SignInCancelledException) {
+                    error = null
+                } else {
+                    Log.e(TAG, "Google sign-in failed: ${e.message}", e)
+                    error = e.message?.takeIf { it.isNotBlank() } ?: "Couldn't sign in with Google. Please try again."
+                }
             }
         )
     }
@@ -146,7 +152,7 @@ fun SignInScreen(
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        text = "• Sync your personal preferences",
+                        text = "• Switch accounts anytime on this device",
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
