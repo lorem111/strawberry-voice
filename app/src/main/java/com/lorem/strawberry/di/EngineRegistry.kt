@@ -150,9 +150,10 @@ class EngineRegistry @Inject constructor(
         _settings.value = settings
     }
 
-    /** Play a short sample phrase to preview a Cartesia voice (or Local TTS when null). */
+    /** Play a short sample phrase to preview a voice without permanently mutating the live voice. */
     fun previewVoice(cartesiaVoiceId: String? = null) {
         val sample = "Hi! I'm Strawberry, your AI voice assistant."
+        val liveVoice = _settings.value.cartesiaVoice
         val engine = if (cartesiaVoiceId != null && cartesia != null) {
             cartesia?.apply {
                 stop()
@@ -166,10 +167,13 @@ class EngineRegistry @Inject constructor(
             }
         }
         engine?.speak(sample)
+        // Restore the configured live voice immediately after speak() snapshots voiceId
+        cartesia?.voice = liveVoice
     }
 
     fun stopPreview() {
         cartesia?.stop()
+        cartesia?.voice = _settings.value.cartesiaVoice
         local?.stop()
     }
 }

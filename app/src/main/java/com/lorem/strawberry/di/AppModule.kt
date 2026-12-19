@@ -101,7 +101,8 @@ object AppModule {
         systemPrompt = { loadSystemPrompt(context) },
         fallbackTts = registry.fallbackTts,
         actionExecutor = actionExecutor,
-        onTurnCompleted = { reviewPromptManager.recordSuccessfulTurn() }
+        onTurnCompleted = { reviewPromptManager.recordSuccessfulTurn() },
+        onError = { reviewPromptManager.recordSessionError() }
     )
 
     private fun loadSystemPrompt(context: Context): String = try {
