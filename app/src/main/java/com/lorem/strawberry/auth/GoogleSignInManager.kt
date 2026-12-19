@@ -75,8 +75,17 @@ class GoogleSignInManager(context: Context) {
         }
     }
 
+    /**
+     * Clears the cached default account in Google Play Services and awaits completion
+     * so the next sign-in intent always opens the account picker.
+     */
+    suspend fun signOutForAccountPicker() = suspendCancellableCoroutine { cont ->
+        googleSignInClient.signOut().addOnCompleteListener {
+            if (cont.isActive) cont.resume(Unit)
+        }
+    }
+
     fun signOut() {
         googleSignInClient.signOut()
-        googleSignInClient.revokeAccess()
     }
 }

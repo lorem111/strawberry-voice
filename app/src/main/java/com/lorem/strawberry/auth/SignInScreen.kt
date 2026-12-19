@@ -4,6 +4,8 @@ import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -16,16 +18,18 @@ import kotlinx.coroutines.launch
 
 private const val TAG = "SignInScreen"
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SignInScreen(
-    onSignInComplete: () -> Unit
+    secureStorage: SecureStorage,
+    onSignInComplete: () -> Unit,
+    onContinueAsGuest: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     val googleSignInManager = remember { GoogleSignInManager(context) }
     val authService = remember { AuthService() }
-    val secureStorage = remember { SecureStorage(context) }
 
     var isLoading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -55,42 +59,54 @@ fun SignInScreen(
                             },
                             onFailure = { e ->
                                 Log.e(TAG, "Auth server error: ${e.message}", e)
-                                error = "Auth server error: ${e.message}"
+                                error = "Could not complete sign-in: ${e.message}"
                                 isLoading = false
                             }
                         )
                     } catch (e: Exception) {
                         Log.e(TAG, "Auth request failed: ${e.message}", e)
-                        error = "Auth request failed: ${e.message}"
+                        error = "Sign-in request failed: ${e.message}"
                         isLoading = false
                     }
                 }
             },
             onFailure = { e ->
                 Log.e(TAG, "Google sign-in failed: ${e.message}", e)
-                error = "Google sign-in failed: ${e.message}"
+                error = "Google sign-in cancelled or failed: ${e.message}"
                 isLoading = false
             }
         )
     }
 
     fun performSignIn() {
-        Log.d(TAG, "Starting sign-in...")
+        Log.d(TAG, "Starting sign-in (clearing cached Google account for account picker)...")
         isLoading = true
         error = null
 
-        val signInIntent = googleSignInManager.getSignInIntent()
-        signInLauncher.launch(signInIntent)
+        scope.launch {
+            googleSignInManager.signOutForAccountPicker()
+            val signInIntent = googleSignInManager.getSignInIntent()
+            signInLauncher.launch(signInIntent)
+        }
     }
 
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background
-    ) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {},
+                navigationIcon = {
+                    IconButton(onClick = onContinueAsGuest) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                }
+            )
+        }
+    ) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(32.dp),
+                .padding(padding)
+                .padding(horizontal = 32.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
@@ -103,12 +119,40 @@ fun SignInScreen(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = "Your AI Voice Assistant",
+                text = "Unlock the full voice assistant",
                 style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(48.dp))
+            Spacer(modifier = Modifier.height(24.dp))
+
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "• Natural HD streaming voices",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "• Faster, smarter AI responses",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "• Sync your personal preferences",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(32.dp))
 
             if (isLoading) {
                 CircularProgressIndicator()
@@ -123,9 +167,18 @@ fun SignInScreen(
                     onClick = { performSignIn() },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(56.dp)
+                        .height(54.dp)
                 ) {
                     Text("Sign in with Google")
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                TextButton(
+                    onClick = onContinueAsGuest,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Continue in Free Guest Mode")
                 }
 
                 error?.let { errorMessage ->
@@ -145,10 +198,10 @@ fun SignInScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(32.dp))
+            Spacer(modifier = Modifier.height(24.dp))
 
             Text(
-                text = "Sign in to get your personalized API keys",
+                text = "Free Guest Mode works anytime — no account needed.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center

@@ -4,6 +4,7 @@ import com.lorem.strawberry.BuildConfig
 import io.ktor.client.*
 import io.ktor.client.call.*
 import io.ktor.client.engine.okhttp.*
+import io.ktor.client.plugins.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.request.*
 import io.ktor.http.*
@@ -32,7 +33,41 @@ data class AuthResponse(
     val sessionToken: String? = null,       // opaque token for refresh + usage logging
     val googleCloudKey: String? = null,
     val featureFlags: List<String>? = null,
+    val tier: String? = null,               // "free" | "pro"
+    val proExpiresAt: String? = null,       // ISO-8601 expiry when Pro
     val user: AuthUser? = null,
+    val error: String? = null
+)
+
+@Serializable
+data class VerifyPurchaseRequest(
+    val purchaseToken: String,
+    val productId: String
+)
+
+@Serializable
+data class VerifyPurchaseResponse(
+    val success: Boolean,
+    val tier: String = "free",
+    val proExpiresAt: String? = null,
+    val openRouterKey: String? = null,
+    val cartesiaToken: String? = null,
+    val cartesiaExpiresAt: String? = null,
+    val featureFlags: List<String>? = null,
+    val error: String? = null
+)
+
+@Serializable
+data class GuestAuthRequest(
+    val installId: String
+)
+
+@Serializable
+data class GuestAuthResponse(
+    val success: Boolean,
+    val openRouterKey: String? = null,
+    val defaultModel: String? = null,
+    val isGuest: Boolean = true,
     val error: String? = null
 )
 
@@ -53,6 +88,29 @@ class AuthService {
                 ignoreUnknownKeys = true
                 isLenient = true
             })
+        }
+        install(HttpTimeout) {
+            connectTimeoutMillis = 15_000
+            requestTimeoutMillis = 20_000
+            socketTimeoutMillis = 20_000
+        }
+    }
+
+    suspend fun provisionGuest(installId: String): Result<GuestAuthResponse> {
+        return try {
+            val response = client.post("${BuildConfig.AUTH_SERVER_URL}/api/guest") {
+                contentType(ContentType.Application.Json)
+                setBody(GuestAuthRequest(installId = installId))
+            }
+
+            val guestResponse: GuestAuthResponse = response.body()
+            if (guestResponse.success && !guestResponse.openRouterKey.isNullOrBlank()) {
+                Result.success(guestResponse)
+            } else {
+                Result.failure(Exception(guestResponse.error ?: "Could not start Guest Mode"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
@@ -89,6 +147,23 @@ class AuthService {
                 // Valid (if empty) JSON body — an empty body labeled as JSON
                 // trips Vercel's body parser if the handler ever reads req.body.
                 setBody("{}")
+            }
+            Result.success(response.body())
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun verifyPurchase(
+        sessionToken: String,
+        purchaseToken: String,
+        productId: String
+    ): Result<VerifyPurchaseResponse> {
+        return try {
+            val response = client.post("${BuildConfig.AUTH_SERVER_URL}/api/verify-purchase") {
+                contentType(ContentType.Application.Json)
+                header(HttpHeaders.Authorization, "Bearer $sessionToken")
+                setBody(VerifyPurchaseRequest(purchaseToken = purchaseToken, productId = productId))
             }
             Result.success(response.body())
         } catch (e: Exception) {
