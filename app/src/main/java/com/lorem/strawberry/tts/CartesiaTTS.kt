@@ -13,14 +13,18 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import io.ktor.utils.io.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import com.lorem.strawberry.core.AppLogger
@@ -62,8 +66,10 @@ class CartesiaTTS(
         }
     }
 
+    @Volatile
     private var audioTrack: AudioTrack? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var speakJob: Job? = null
 
     private val _state = MutableStateFlow<TtsState>(TtsState.Idle)
     override val state: StateFlow<TtsState> = _state.asStateFlow()
@@ -85,46 +91,48 @@ class CartesiaTTS(
 
     override fun speak(text: String) {
         val voiceId = CartesiaVoices.resolveValid(voice)
-        scope.launch {
+        speakJob?.cancel()
+        releaseTrack()
+        // Reset state synchronously so observers never read a stale Error from a prior utterance
+        _state.value = TtsState.Idle
+        speakJob = scope.launch {
             try {
                 _state.value = TtsState.Speaking()
 
                 logger.d(TAG, "Starting Cartesia streaming TTS...")
                 val startTime = System.currentTimeMillis()
 
-                streamAudio(text, voiceId, startTime)
+                val streamed = streamAudio(text, voiceId, startTime)
 
-                // Log TTS usage
-                val durationMs = System.currentTimeMillis() - startTime
-                UsageLogger.logTtsUsage(
-                    engine = "cartesia",
-                    durationMs = durationMs,
-                    textLength = text.length
-                )
-
+                if (streamed) {
+                    val durationMs = System.currentTimeMillis() - startTime
+                    UsageLogger.logTtsUsage(
+                        engine = "cartesia",
+                        durationMs = durationMs,
+                        textLength = text.length
+                    )
+                }
+            } catch (e: CancellationException) {
+                releaseTrack()
+                throw e
             } catch (e: Exception) {
                 logger.e(TAG, "Cartesia TTS error", e)
-                _state.value = TtsState.Error("TTS Error: ${e.message}")
+                releaseTrack()
+                _state.value = TtsState.Error("Voice playback unavailable")
             }
         }
     }
 
-    private suspend fun streamAudio(text: String, voiceId: String, startTime: Long) {
-        // Initialize AudioTrack for streaming playback
-        initAudioTrack()
-        audioTrack?.play()
-
+    private suspend fun streamAudio(text: String, voiceId: String, startTime: Long): Boolean {
         var token = tokenProvider(null)
         if (token == null) {
             logger.e(TAG, "No Cartesia token available (not signed in or over quota)")
             releaseTrack()
-            _state.value = TtsState.Error("TTS unavailable — check your usage limit")
-            return
+            _state.value = TtsState.Error("HD voice unavailable — switching to device voice")
+            return false
         }
 
-        // Attempt once; on a 401 the token is stale/expired, so refresh (to a
-        // different token) and retry exactly once. A 401 arrives before any audio
-        // bytes, so no partial playback happens on the discarded attempt.
+        // Attempt once; on a 401 the token is stale/expired, so refresh and retry once.
         var outcome = streamOnce(text, voiceId, startTime, token)
         if (outcome == Attempt.UNAUTHORIZED) {
             logger.d(TAG, "Cartesia 401 — refreshing token and retrying once")
@@ -134,22 +142,17 @@ class CartesiaTTS(
         }
 
         if (outcome != Attempt.STREAMED) {
-            // Ensure teardown for every non-success path (incl. a second 401, which
-            // streamOnce intentionally leaves un-torn-down for the retry). releaseTrack
-            // is idempotent; only set an error if one wasn't set already.
             releaseTrack()
             if (_state.value !is TtsState.Error) {
-                _state.value = TtsState.Error("TTS unavailable — check your usage limit")
+                _state.value = TtsState.Error("Voice playback unavailable")
             }
-            return
+            return false
         }
 
-        // Wait for AudioTrack buffer to drain (audio plays while streaming, so just wait for buffer)
-        // Buffer is typically ~100-200ms, add small margin
-        val bufferDrainMs = 500L
-        kotlinx.coroutines.delay(bufferDrainMs)
-
+        // Wait briefly for AudioTrack stream buffer to drain
+        kotlinx.coroutines.delay(350L)
         cleanup()
+        return true
     }
 
     /** One TTS request+stream attempt. Returns whether it streamed, hit a 401, or otherwise failed. */
@@ -187,7 +190,7 @@ class CartesiaTTS(
                     result = Attempt.UNAUTHORIZED
                 } else {
                     releaseTrack()
-                    _state.value = TtsState.Error("Cartesia error: ${response.status}")
+                    _state.value = TtsState.Error("Voice playback unavailable")
                     result = Attempt.FAILED
                 }
                 return@execute
@@ -200,10 +203,13 @@ class CartesiaTTS(
 
             try {
                 while (!channel.isClosedForRead) {
+                    coroutineContext.ensureActive()
                     val bytesRead = channel.readAvailable(buffer)
                     if (bytesRead > 0) {
                         if (!firstChunkReceived) {
                             firstChunkReceived = true
+                            initAudioTrack()
+                            audioTrack?.play()
                             val latency = System.currentTimeMillis() - startTime
                             _state.value = TtsState.Speaking(latencyMs = latency)
                             logger.d(TAG, "First audio chunk received in ${latency}ms")
@@ -240,11 +246,19 @@ class CartesiaTTS(
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                logger.d(TAG, "Stream ended: ${e.message}")
+                logger.w(TAG, "Audio stream interrupted: ${e.message}")
+                result = Attempt.FAILED
             }
 
-            logger.d(TAG, "Streaming complete. Total bytes: $totalBytesWritten")
+            if (totalBytesWritten == 0 && result == Attempt.STREAMED) {
+                logger.w(TAG, "Audio stream returned 0 bytes")
+                result = Attempt.FAILED
+            }
+
+            logger.d(TAG, "Streaming complete. Total bytes: $totalBytesWritten, result=$result")
         }
 
         return result
@@ -299,6 +313,8 @@ class CartesiaTTS(
     }
 
     override fun stop() {
+        speakJob?.cancel()
+        speakJob = null
         cleanup()
     }
 

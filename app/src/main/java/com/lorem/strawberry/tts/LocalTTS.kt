@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import com.lorem.strawberry.core.AppLogger
 import com.lorem.strawberry.core.TtsEngine
 import com.lorem.strawberry.core.TtsState
@@ -20,6 +21,9 @@ class LocalTTS(
 
     private var tts: TextToSpeech? = null
     private var isInitialized = false
+    private val utteranceSeq = AtomicLong(0L)
+    @Volatile
+    private var activeUtteranceId: String? = null
 
     private val _state = MutableStateFlow<TtsState>(TtsState.Idle)
     override val state: StateFlow<TtsState> = _state.asStateFlow()
@@ -41,7 +45,7 @@ class LocalTTS(
     override var speechRate: Float
         get() = _speechRate
         set(value) {
-            _speechRate = value.coerceIn(0.6f, 2.0f)
+            _speechRate = value.coerceIn(0.6f, 1.5f)
             if (isInitialized) {
                 tts?.setSpeechRate(_speechRate)
             }
@@ -55,22 +59,30 @@ class LocalTTS(
         tts = TextToSpeech(context) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 isInitialized = true
-                tts?.language = Locale.US
+                val defaultLangResult = tts?.setLanguage(Locale.getDefault())
+                if (defaultLangResult == TextToSpeech.LANG_MISSING_DATA ||
+                    defaultLangResult == TextToSpeech.LANG_NOT_SUPPORTED
+                ) {
+                    tts?.language = Locale.US
+                }
                 tts?.setSpeechRate(_speechRate)
                 updateAudioAttributes()
 
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
+                        if (utteranceId != null && utteranceId != activeUtteranceId) return
                         _state.value = TtsState.Speaking()
                     }
 
                     override fun onDone(utteranceId: String?) {
+                        if (utteranceId != null && utteranceId != activeUtteranceId) return
                         _state.value = TtsState.Idle
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        _state.value = TtsState.Error("TTS playback error")
+                        if (utteranceId != null && utteranceId != activeUtteranceId) return
+                        _state.value = TtsState.Error("Voice playback unavailable")
                     }
                 })
 
@@ -102,14 +114,22 @@ class LocalTTS(
 
     override fun speak(text: String) {
         if (!isInitialized) {
-            _state.value = TtsState.Error("TTS not initialized")
+            _state.value = TtsState.Error("Device voice is still starting up — please try again.")
             return
         }
 
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "tts_utterance")
+        // Reset stale Error synchronously before queuing new utterance
+        _state.value = TtsState.Idle
+        val id = "tts_${utteranceSeq.incrementAndGet()}"
+        activeUtteranceId = id
+        val rc = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+        if (rc != TextToSpeech.SUCCESS) {
+            _state.value = TtsState.Error("Voice playback unavailable")
+        }
     }
 
     override fun stop() {
+        activeUtteranceId = null
         tts?.stop()
         _state.value = TtsState.Idle
     }
