@@ -182,7 +182,7 @@ class GeminiApi(
                 }
                 val parts = buildList {
                     add(GeminiPart(text = msg.text))
-                    msg.imagePath?.let { path ->
+                    msg.imagePaths.forEach { path ->
                         imageEncoder.encode(path)?.let { encoded ->
                             add(GeminiPart(inlineData = GeminiInlineData(encoded.mimeType, encoded.base64)))
                         }
