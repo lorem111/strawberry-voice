@@ -2,6 +2,8 @@ package com.lorem.strawberry.di
 
 import android.content.Context
 import androidx.room.Room
+import com.lorem.strawberry.actions.ActionExecutor
+import com.lorem.strawberry.actions.DeviceActionExecutor
 import com.lorem.strawberry.audio.BluetoothScoManager
 import com.lorem.strawberry.audio.SpeechRecognizerManager
 import com.lorem.strawberry.chat.ChatDao
@@ -17,6 +19,7 @@ import com.lorem.strawberry.core.ForegroundController
 import com.lorem.strawberry.core.ImageEncoder
 import com.lorem.strawberry.core.ScoController
 import com.lorem.strawberry.core.SpeechInput
+import com.lorem.strawberry.review.ReviewPromptManager
 import dagger.Binds
 import dagger.Module
 import dagger.Provides
@@ -49,6 +52,9 @@ abstract class BindingsModule {
 
     @Binds
     abstract fun bindImageEncoder(impl: ImageStore): ImageEncoder
+
+    @Binds
+    abstract fun bindActionExecutor(impl: DeviceActionExecutor): ActionExecutor
 }
 
 @Module
@@ -79,6 +85,8 @@ object AppModule {
         registry: EngineRegistry,
         foreground: ForegroundController,
         logger: AppLogger,
+        actionExecutor: ActionExecutor,
+        reviewPromptManager: ReviewPromptManager,
         @ApplicationContext context: Context
     ): ConversationOrchestrator = ConversationOrchestrator(
         scope = scope,
@@ -90,7 +98,10 @@ object AppModule {
         settings = registry.settings,
         foreground = foreground,
         logger = logger,
-        systemPrompt = { loadSystemPrompt(context) }
+        systemPrompt = { loadSystemPrompt(context) },
+        fallbackTts = registry.fallbackTts,
+        actionExecutor = actionExecutor,
+        onTurnCompleted = { reviewPromptManager.recordSuccessfulTurn() }
     )
 
     private fun loadSystemPrompt(context: Context): String = try {

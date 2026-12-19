@@ -10,6 +10,7 @@ import com.lorem.strawberry.core.TtsEngine
 import com.lorem.strawberry.llm.GeminiApi
 import com.lorem.strawberry.llm.OpenRouterApi
 import com.lorem.strawberry.settings.AppSettings
+import com.lorem.strawberry.settings.LlmModelId
 import com.lorem.strawberry.settings.SettingsDataStore
 import com.lorem.strawberry.settings.TtsEngineId
 import com.lorem.strawberry.tts.CartesiaTTS
@@ -53,6 +54,9 @@ class EngineRegistry @Inject constructor(
     private val _activeTts = MutableStateFlow<TtsEngine?>(null)
     val activeTts: StateFlow<TtsEngine?> = _activeTts.asStateFlow()
 
+    private val _fallbackTts = MutableStateFlow<TtsEngine?>(null)
+    val fallbackTts: StateFlow<TtsEngine?> = _fallbackTts.asStateFlow()
+
     private val _activeLlm = MutableStateFlow<LlmClient?>(null)
     val activeLlm: StateFlow<LlmClient?> = _activeLlm.asStateFlow()
 
@@ -66,11 +70,22 @@ class EngineRegistry @Inject constructor(
     init {
         appScope.launch {
             combine(settingsDataStore.settings, secureStorage.changes) { stored, _ ->
-                // Server-provisioned keys (from sign-in) take precedence
+                // Server-provisioned keys (sign-in or guest mode) take precedence.
+                // In Guest Mode (not signed in), force the free model & disable paid web search.
+                val effectiveModel = if (!secureStorage.isSignedIn && !LlmModelId.isFreeModel(stored.llmModel)) {
+                    LlmModelId.GUEST_FREE
+                } else {
+                    stored.llmModel
+                }
+                val hasSearchFlag = secureStorage.isSignedIn &&
+                    secureStorage.hasFeatureFlag(SecureStorage.FLAG_GEMINI_SEARCH)
+                val effectiveSearch = if (hasSearchFlag) stored.geminiSearch else false
                 stored.copy(
                     openRouterApiKey = secureStorage.openRouterApiKey ?: "",
                     sessionToken = secureStorage.sessionToken ?: "",
-                    googleCloudApiKey = secureStorage.googleCloudApiKey ?: ""
+                    googleCloudApiKey = secureStorage.googleCloudApiKey ?: "",
+                    llmModel = effectiveModel,
+                    geminiSearch = effectiveSearch
                 )
             }
                 .distinctUntilChanged()
@@ -118,17 +133,43 @@ class EngineRegistry @Inject constructor(
         cartesia?.voice = settings.cartesiaVoice
         listOfNotNull(cartesia, local).forEach {
             it.useVoiceCommunication = settings.carMode
+            it.speechRate = settings.speechRate
         }
 
+        // Always fall back to Local TTS when Cartesia isn't available (e.g. Guest Mode)
         _activeTts.value = when (settings.ttsEngine) {
-            TtsEngineId.CARTESIA -> cartesia
+            TtsEngineId.CARTESIA -> cartesia ?: local
             else -> local
         }
+        _fallbackTts.value = local
         // Search is served by OpenRouter web search now; the direct Gemini path is kept
         // dormant (temporary — remove GeminiApi + googleCloudApiKey once this is settled).
         _activeLlm.value = openRouter
 
         applied = settings
         _settings.value = settings
+    }
+
+    /** Play a short sample phrase to preview a Cartesia voice (or Local TTS when null). */
+    fun previewVoice(cartesiaVoiceId: String? = null) {
+        val sample = "Hi! I'm Strawberry, your AI voice assistant."
+        val engine = if (cartesiaVoiceId != null && cartesia != null) {
+            cartesia?.apply {
+                stop()
+                voice = cartesiaVoiceId
+                speechRate = _settings.value.speechRate
+            }
+        } else {
+            local?.apply {
+                stop()
+                speechRate = _settings.value.speechRate
+            }
+        }
+        engine?.speak(sample)
+    }
+
+    fun stopPreview() {
+        cartesia?.stop()
+        local?.stop()
     }
 }
