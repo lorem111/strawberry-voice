@@ -37,6 +37,16 @@ class LocalTTS(
             updateAudioAttributes()
         }
 
+    private var _speechRate: Float = 1.0f
+    override var speechRate: Float
+        get() = _speechRate
+        set(value) {
+            _speechRate = value.coerceIn(0.6f, 2.0f)
+            if (isInitialized) {
+                tts?.setSpeechRate(_speechRate)
+            }
+        }
+
     companion object {
         private const val TAG = "LocalTTS"
     }
@@ -46,7 +56,7 @@ class LocalTTS(
             if (status == TextToSpeech.SUCCESS) {
                 isInitialized = true
                 tts?.language = Locale.US
-                tts?.setSpeechRate(1.0f)
+                tts?.setSpeechRate(_speechRate)
                 updateAudioAttributes()
 
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {

@@ -30,18 +30,18 @@ import com.lorem.strawberry.settings.TtsEngineId
 import com.lorem.strawberry.telemetry.UsageLogger
 
 @Serializable
-data class CartesiaRequest(
-    val model_id: String,
-    val transcript: String,
-    val voice: CartesiaVoice,
-    val output_format: CartesiaOutputFormat,
-    val language: String = "en"
+data class CartesiaGenerationConfig(
+    val speed: Float
 )
 
 @Serializable
-data class CartesiaVoice(
-    val mode: String = "id",
-    val id: String
+data class CartesiaRequest(
+    val model_id: String,
+    val transcript: String,
+    val voice: String,
+    val output_format: CartesiaOutputFormat,
+    val language: String = "en",
+    val generation_config: CartesiaGenerationConfig? = null
 )
 
 @Serializable
@@ -71,19 +71,20 @@ class CartesiaTTS(
     override val id: String = TtsEngineId.CARTESIA
     override var voice: String? = CartesiaVoices.DEFAULT
     override var useVoiceCommunication: Boolean = false
+    override var speechRate: Float = 1.0f
 
     companion object {
         private const val TAG = "CartesiaTTS"
         private const val SAMPLE_RATE = 24000
         private const val API_URL = "https://api.cartesia.ai/tts/bytes"
-        private const val API_VERSION = "2026-03-01"
-        private const val MODEL_ID = "sonic-3"  // Latest model
+        private const val API_VERSION = "2026-08-14"
+        private const val MODEL_ID = "sonic-3.6"
     }
 
     private enum class Attempt { STREAMED, UNAUTHORIZED, FAILED }
 
     override fun speak(text: String) {
-        val voiceId = voice ?: CartesiaVoices.DEFAULT
+        val voiceId = CartesiaVoices.resolveValid(voice)
         scope.launch {
             try {
                 _state.value = TtsState.Speaking()
@@ -166,12 +167,15 @@ class CartesiaTTS(
                 CartesiaRequest(
                     model_id = MODEL_ID,
                     transcript = text,
-                    voice = CartesiaVoice(mode = "id", id = voiceId),
+                    voice = voiceId,
                     output_format = CartesiaOutputFormat(
                         container = "raw",
                         encoding = "pcm_f32le",
                         sample_rate = SAMPLE_RATE
-                    )
+                    ),
+                    generation_config = if (speechRate != 1.0f) {
+                        CartesiaGenerationConfig(speed = speechRate.coerceIn(0.6f, 1.5f))
+                    } else null
                 )
             )
         }.execute { response ->
