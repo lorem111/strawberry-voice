@@ -7,6 +7,12 @@
     <!-- Required for OpenRouter API calls -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- Required for Google Play Subscriptions -->
+    <uses-permission android:name="com.android.vending.BILLING" />
+
+    <!-- Optional: for on-device timer & alarm voice actions -->
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+
     <!-- Required for Car Mode (Bluetooth hands-free) -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
@@ -33,6 +39,7 @@
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.VoiceAssistant">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -77,6 +84,31 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.speech.RecognitionService" />
+            </intent-filter>
+        </service>
+
+        <!-- Home Screen Widget (1-tap voice launch) -->
+        <receiver
+            android:name=".widget.StrawberryWidgetProvider"
+            android:exported="true"
+            android:label="Ask Strawberry">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/strawberry_widget_info" />
+        </receiver>
+
+        <!-- Quick Settings Tile (1-tap voice launch from notification shade) -->
+        <service
+            android:name=".widget.StrawberryTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_mic_coral"
+            android:label="Strawberry"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
         </service>
 
