@@ -5,6 +5,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.ClickableText
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -16,12 +17,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -31,12 +35,15 @@ private sealed interface MarkdownBlock {
     data class Heading(val level: Int, val text: String) : MarkdownBlock
     data class Paragraph(val text: String) : MarkdownBlock
     data class BulletItem(val marker: String, val text: String) : MarkdownBlock
+    data class BlockQuote(val text: String) : MarkdownBlock
+    data object Divider : MarkdownBlock
     data class CodeBlock(val language: String, val code: String) : MarkdownBlock
 }
 
 /**
  * Clean, zero-dependency Markdown renderer styled after Claude / ChatGPT / Gemini mobile prose.
- * Supports headings, bold, italic, inline code pills, bullet/numbered lists, and copyable code blocks.
+ * Supports headings (1-6), bold, italic, bold-italic, strikethrough, clickable links,
+ * inline code pills, blockquotes, dividers, bullet/numbered lists, and copyable code blocks.
  */
 @Composable
 fun MarkdownText(
@@ -47,6 +54,7 @@ fun MarkdownText(
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
     val inlineCodeBg = MaterialTheme.colorScheme.surfaceContainerHigh
     val accentColor = MaterialTheme.colorScheme.primary
+    val dividerColor = MaterialTheme.colorScheme.outlineVariant
 
     SelectionContainer(modifier = modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -58,22 +66,26 @@ fun MarkdownText(
                             2 -> 18.sp
                             else -> 16.sp
                         }
-                        Text(
-                            text = parseInlineMarkdown(block.text, inlineCodeBg, accentColor),
-                            color = textColor,
-                            fontSize = size,
-                            lineHeight = (size.value + 7).sp,
-                            fontWeight = FontWeight.SemiBold,
+                        MarkdownInlineText(
+                            annotated = parseInlineMarkdown(block.text, inlineCodeBg, accentColor),
+                            style = TextStyle(
+                                color = textColor,
+                                fontSize = size,
+                                lineHeight = (size.value + 7).sp,
+                                fontWeight = FontWeight.SemiBold
+                            ),
                             modifier = Modifier.padding(top = 4.dp)
                         )
                     }
 
                     is MarkdownBlock.Paragraph -> {
-                        Text(
-                            text = parseInlineMarkdown(block.text, inlineCodeBg, accentColor),
-                            color = textColor,
-                            fontSize = 16.sp,
-                            lineHeight = 24.sp
+                        MarkdownInlineText(
+                            annotated = parseInlineMarkdown(block.text, inlineCodeBg, accentColor),
+                            style = TextStyle(
+                                color = textColor,
+                                fontSize = 16.sp,
+                                lineHeight = 24.sp
+                            )
                         )
                     }
 
@@ -91,14 +103,50 @@ fun MarkdownText(
                                 fontWeight = FontWeight.Medium,
                                 modifier = Modifier.padding(start = 4.dp)
                             )
-                            Text(
-                                text = parseInlineMarkdown(block.text, inlineCodeBg, accentColor),
-                                color = textColor,
-                                fontSize = 16.sp,
-                                lineHeight = 24.sp,
+                            MarkdownInlineText(
+                                annotated = parseInlineMarkdown(block.text, inlineCodeBg, accentColor),
+                                style = TextStyle(
+                                    color = textColor,
+                                    fontSize = 16.sp,
+                                    lineHeight = 24.sp
+                                ),
                                 modifier = Modifier.weight(1f)
                             )
                         }
+                    }
+
+                    is MarkdownBlock.BlockQuote -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(3.dp)
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(accentColor.copy(alpha = 0.7f))
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            MarkdownInlineText(
+                                annotated = parseInlineMarkdown(block.text, inlineCodeBg, accentColor),
+                                style = TextStyle(
+                                    color = textColor.copy(alpha = 0.85f),
+                                    fontSize = 15.sp,
+                                    lineHeight = 23.sp,
+                                    fontStyle = FontStyle.Italic
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    is MarkdownBlock.Divider -> {
+                        HorizontalDivider(
+                            color = dividerColor,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
                     }
 
                     is MarkdownBlock.CodeBlock -> {
@@ -107,6 +155,40 @@ fun MarkdownText(
                 }
             }
         }
+    }
+}
+
+@Suppress("DEPRECATION")
+@Composable
+private fun MarkdownInlineText(
+    annotated: AnnotatedString,
+    style: TextStyle,
+    modifier: Modifier = Modifier
+) {
+    val uriHandler = LocalUriHandler.current
+    val hasLinks = remember(annotated) {
+        annotated.getStringAnnotations(tag = "URL", start = 0, end = annotated.length).isNotEmpty()
+    }
+    if (hasLinks) {
+        ClickableText(
+            text = annotated,
+            style = style,
+            modifier = modifier,
+            onClick = { offset ->
+                annotated.getStringAnnotations(tag = "URL", start = offset, end = offset)
+                    .firstOrNull()?.item?.let { url ->
+                        if (url.startsWith("https://") || url.startsWith("http://")) {
+                            runCatching { uriHandler.openUri(url) }
+                        }
+                    }
+            }
+        )
+    } else {
+        Text(
+            text = annotated,
+            style = style,
+            modifier = modifier
+        )
     }
 }
 
@@ -172,7 +254,9 @@ private fun CodeBlockCard(language: String, code: String) {
 
 private val NUMBERED_LIST = Regex("^(\\d+\\.)\\s+(.*)$")
 private val BULLET_LIST = Regex("^[-*•]\\s+(.*)$")
-private val HEADING_REGEX = Regex("^(#{1,3})\\s+(.*)$")
+private val HEADING_REGEX = Regex("^(#{1,6})\\s+(.*)$")
+private val DIVIDER_REGEX = Regex("^([-*_])\\1{2,}$")
+private val BLOCKQUOTE_REGEX = Regex("^>\\s?(.*)$")
 
 private fun parseMarkdownBlocks(input: String): List<MarkdownBlock> {
     val blocks = mutableListOf<MarkdownBlock>()
@@ -211,6 +295,27 @@ private fun parseMarkdownBlocks(input: String): List<MarkdownBlock> {
             continue
         }
 
+        if (DIVIDER_REGEX.matches(trimmed)) {
+            flushParagraph()
+            blocks += MarkdownBlock.Divider
+            i++
+            continue
+        }
+
+        val quoteMatch = BLOCKQUOTE_REGEX.matchEntire(trimmed)
+        if (quoteMatch != null) {
+            flushParagraph()
+            val quoteLines = mutableListOf(quoteMatch.groupValues[1])
+            i++
+            while (i < lines.size) {
+                val nextMatch = BLOCKQUOTE_REGEX.matchEntire(lines[i].trim()) ?: break
+                quoteLines += nextMatch.groupValues[1]
+                i++
+            }
+            blocks += MarkdownBlock.BlockQuote(quoteLines.joinToString("\n").trim())
+            continue
+        }
+
         val headingMatch = HEADING_REGEX.matchEntire(trimmed)
         if (headingMatch != null) {
             flushParagraph()
@@ -242,7 +347,9 @@ private fun parseMarkdownBlocks(input: String): List<MarkdownBlock> {
     return blocks
 }
 
-private val INLINE_TOKEN = Regex("(\\*\\*[^*]+\\*\\*|`[^`]+`|\\[[^\\]]+]\\([^)]+\\)|\\*[^*\\s][^*]*\\*)")
+private val INLINE_TOKEN = Regex(
+    "(\\*\\*\\*[^*]+\\*\\*\\*|\\*\\*[^*]+\\*\\*|~~[^~]+~~|`[^`]+`|\\[[^\\]]+]\\([^)]+\\)|\\*[^*\\s][^*]*\\*|_[^_\\s][^_]*_)"
+)
 
 private fun parseInlineMarkdown(
     text: String,
@@ -256,6 +363,11 @@ private fun parseInlineMarkdown(
         }
         val token = match.value
         when {
+            token.startsWith("***") && token.endsWith("***") && token.length > 6 -> {
+                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, fontStyle = FontStyle.Italic)) {
+                    append(token.substring(3, token.length - 3))
+                }
+            }
             token.startsWith("**") && token.endsWith("**") -> {
                 val inner = token.substring(2, token.length - 2)
                 if (inner.startsWith("`") && inner.endsWith("`") && inner.length >= 2) {
@@ -275,6 +387,11 @@ private fun parseInlineMarkdown(
                     }
                 }
             }
+            token.startsWith("~~") && token.endsWith("~~") && token.length > 4 -> {
+                withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) {
+                    append(token.substring(2, token.length - 2))
+                }
+            }
             token.startsWith("`") && token.endsWith("`") -> {
                 withStyle(
                     SpanStyle(
@@ -288,12 +405,31 @@ private fun parseInlineMarkdown(
             }
             token.startsWith("[") -> {
                 val closeBracket = token.indexOf(']')
+                val openParen = token.indexOf('(', closeBracket)
+                val closeParen = token.lastIndexOf(')')
                 val label = if (closeBracket > 1) token.substring(1, closeBracket) else token
-                withStyle(SpanStyle(color = linkColor, fontWeight = FontWeight.Medium)) {
-                    append(label)
+                val url = if (openParen > closeBracket && closeParen > openParen) {
+                    token.substring(openParen + 1, closeParen).trim()
+                } else ""
+                if (url.startsWith("http://") || url.startsWith("https://")) {
+                    pushStringAnnotation(tag = "URL", annotation = url)
+                    withStyle(
+                        SpanStyle(
+                            color = linkColor,
+                            fontWeight = FontWeight.Medium,
+                            textDecoration = TextDecoration.Underline
+                        )
+                    ) {
+                        append(label)
+                    }
+                    pop()
+                } else {
+                    withStyle(SpanStyle(color = linkColor, fontWeight = FontWeight.Medium)) {
+                        append(label)
+                    }
                 }
             }
-            token.startsWith("*") && token.endsWith("*") -> {
+            (token.startsWith("*") && token.endsWith("*")) || (token.startsWith("_") && token.endsWith("_")) -> {
                 withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
                     append(token.substring(1, token.length - 1))
                 }
