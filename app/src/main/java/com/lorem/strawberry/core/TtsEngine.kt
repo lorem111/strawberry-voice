@@ -35,6 +35,15 @@ interface TtsEngine {
 
     fun speak(text: String)
 
+    /** Optional hint that a multi-sentence reply is starting (enables gapless AudioTrack reuse). */
+    fun beginSession() {}
+
+    /** Optional hint to prefetch the next sentence while the current one plays. */
+    fun prefetch(text: String) {}
+
+    /** Optional hint that a multi-sentence reply has finished draining. */
+    fun endSession() {}
+
     fun stop()
 
     /** Release all resources. The engine must not be used afterwards. */

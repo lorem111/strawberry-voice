@@ -16,10 +16,10 @@ data class StoredMessage(
 )
 
 /**
- * Persistence for chat threads. Implemented by RoomChatStore; faked in tests.
+ * Persistence for chat threads (account-scoped). Implemented by RoomChatStore; faked in tests.
  */
 interface ChatStore {
-    /** All chats, newest activity first. */
+    /** Chats for the currently active account (or guest), newest activity first. */
     val chats: Flow<List<ChatSummary>>
 
     fun messages(chatId: Long): Flow<List<StoredMessage>>
@@ -33,4 +33,10 @@ interface ChatStore {
     suspend fun deleteLastAssistantMessage(chatId: Long)
 
     suspend fun deleteChat(chatId: Long)
+
+    /** Adopt guest threads into the newly signed-in account so first-run history is preserved. */
+    suspend fun adoptGuestChatsToCurrentOwner() {}
+
+    /** Purge all local threads belonging to the currently active owner (e.g. on Delete Account). */
+    suspend fun deleteAllChatsForCurrentOwner() {}
 }
