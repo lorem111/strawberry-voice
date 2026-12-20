@@ -5,10 +5,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Build
+import com.lorem.strawberry.core.AppLogger
+import com.lorem.strawberry.core.ScoController
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -16,13 +20,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.concurrent.thread
-import com.lorem.strawberry.core.AppLogger
-import com.lorem.strawberry.core.ScoController
 
 /**
- * Manages Bluetooth SCO (Synchronous Connection-Oriented) audio connection.
- * When enabled, routes audio through the Bluetooth hands-free profile (HFP),
- * making the app appear as a phone call to car Bluetooth systems.
+ * "Armed" Bluetooth SCO / Car Mode audio manager.
+ *
+ * When enabled, monitors connected Bluetooth hands-free devices via [AudioDeviceCallback]
+ * and ONLY switches to MODE_IN_COMMUNICATION + Bluetooth SCO (API 31+ setCommunicationDevice,
+ * legacy startBluetoothSco below API 31) while a Bluetooth hands-free device is actually present.
+ * When disconnected, automatically restores MODE_NORMAL so normal phone audio is never hijacked.
  */
 @Singleton
 class BluetoothScoManager @Inject constructor(
@@ -42,9 +47,10 @@ class BluetoothScoManager @Inject constructor(
     private val _scoState = MutableStateFlow(ScoState.DISCONNECTED)
     val scoState: StateFlow<ScoState> = _scoState.asStateFlow()
 
+    private var armed = false
     private var scoReceiver: BroadcastReceiver? = null
+    private var deviceCallback: AudioDeviceCallback? = null
 
-    // Silent audio to keep SCO alive when mic is off
     private var silentAudioThread: Thread? = null
     @Volatile private var playingSilence = false
 
@@ -55,116 +61,139 @@ class BluetoothScoManager @Inject constructor(
         ERROR
     }
 
-    /**
-     * Start Bluetooth SCO connection (car mode).
-     * This makes the app appear as a phone call to the car's Bluetooth system.
-     */
     override fun start() {
-        if (_isActive.value) {
-            logger.d(TAG, "SCO already active")
-            return
-        }
-
-        logger.i(TAG, "=== Starting Bluetooth SCO (Car Mode) ===")
-        logger.i(TAG, "SCO available off call: ${audioManager.isBluetoothScoAvailableOffCall}")
-        logger.i(TAG, "Bluetooth SCO currently on: ${audioManager.isBluetoothScoOn}")
-        logger.i(TAG, "Current audio mode: ${audioManager.mode}")
-
-        // Register receiver to monitor SCO state
-        registerScoReceiver()
-
-        try {
-            // Set audio mode to communication (voice call mode)
-            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            logger.i(TAG, "Set audio mode to MODE_IN_COMMUNICATION")
-
-            // Start Bluetooth SCO
-            @Suppress("DEPRECATION")
-            audioManager.startBluetoothSco()
-            logger.i(TAG, "Called startBluetoothSco()")
-
-            @Suppress("DEPRECATION")
-            audioManager.isBluetoothScoOn = true
-            logger.i(TAG, "Set isBluetoothScoOn = true")
-
-            _scoState.value = ScoState.CONNECTING
-            _isActive.value = true
-
-            logger.i(TAG, "Bluetooth SCO start requested, waiting for connection...")
-        } catch (e: Exception) {
-            logger.e(TAG, "Failed to start Bluetooth SCO", e)
-            _scoState.value = ScoState.ERROR
-            cleanup()
-        }
-    }
-
-    /**
-     * Stop Bluetooth SCO connection and return to normal audio mode.
-     */
-    override fun stop() {
-        if (!_isActive.value) {
-            logger.d(TAG, "SCO not active, nothing to stop")
-            return
-        }
-
-        logger.d(TAG, "Stopping Bluetooth SCO...")
-        cleanup()
-    }
-
-    private fun cleanup() {
-        try {
-            @Suppress("DEPRECATION")
-            audioManager.isBluetoothScoOn = false
-            @Suppress("DEPRECATION")
-            audioManager.stopBluetoothSco()
-            audioManager.mode = AudioManager.MODE_NORMAL
-
-            unregisterScoReceiver()
-
-            _isActive.value = false
+        armed = true
+        registerDeviceCallback()
+        if (findBluetoothScoDevice() != null) {
+            engageSco()
+        } else {
+            logger.d(TAG, "Car Mode armed — waiting for Bluetooth hands-free device")
             _scoState.value = ScoState.DISCONNECTED
+        }
+    }
 
-            logger.d(TAG, "Bluetooth SCO stopped and cleaned up")
+    override fun stop() {
+        armed = false
+        unregisterDeviceCallback()
+        stopKeepalive()
+        disengageSco()
+    }
+
+    private fun findBluetoothScoDevice(): AudioDeviceInfo? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val commDevices = runCatching { audioManager.availableCommunicationDevices }.getOrNull().orEmpty()
+            commDevices.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            }?.let { return it }
+        }
+        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        return outputs.firstOrNull {
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+        }
+    }
+
+    private fun engageSco() {
+        if (_isActive.value) return
+        val btDevice = findBluetoothScoDevice() ?: return
+
+        logger.i(TAG, "Engaging Bluetooth Car Mode SCO on ${btDevice.productName}")
+        try {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val ok = audioManager.setCommunicationDevice(btDevice)
+                if (ok) {
+                    _isActive.value = true
+                    _scoState.value = ScoState.CONNECTED
+                    logger.i(TAG, "API 31+ setCommunicationDevice succeeded")
+                } else {
+                    logger.w(TAG, "setCommunicationDevice returned false — falling back to legacy SCO")
+                    engageLegacySco()
+                }
+            } else {
+                engageLegacySco()
+            }
         } catch (e: Exception) {
-            logger.e(TAG, "Error during SCO cleanup", e)
+            logger.e(TAG, "Failed to engage Bluetooth SCO", e)
+            disengageSco(keepErrorState = true)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun engageLegacySco() {
+        registerScoReceiver()
+        audioManager.startBluetoothSco()
+        audioManager.isBluetoothScoOn = true
+        _scoState.value = ScoState.CONNECTING
+        _isActive.value = true
+    }
+
+    private fun disengageSco(keepErrorState: Boolean = false) {
+        if (!_isActive.value && audioManager.mode == AudioManager.MODE_NORMAL) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { audioManager.clearCommunicationDevice() }
+            }
+            @Suppress("DEPRECATION")
+            runCatching {
+                audioManager.isBluetoothScoOn = false
+                audioManager.stopBluetoothSco()
+            }
+            audioManager.mode = AudioManager.MODE_NORMAL
+            unregisterScoReceiver()
+            _isActive.value = false
+            _scoState.value = if (keepErrorState) ScoState.ERROR else ScoState.DISCONNECTED
+            logger.d(TAG, "Bluetooth SCO disengaged (MODE_NORMAL restored)")
+        } catch (e: Exception) {
+            logger.e(TAG, "Error during SCO disengage", e)
+        }
+    }
+
+    private fun registerDeviceCallback() {
+        if (deviceCallback != null) return
+        val cb = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                if (armed && !_isActive.value && findBluetoothScoDevice() != null) {
+                    engageSco()
+                }
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                if (_isActive.value && findBluetoothScoDevice() == null) {
+                    logger.i(TAG, "Bluetooth hands-free disconnected — releasing Car Mode audio")
+                    stopKeepalive()
+                    disengageSco()
+                }
+            }
+        }
+        deviceCallback = cb
+        audioManager.registerAudioDeviceCallback(cb, null)
+    }
+
+    private fun unregisterDeviceCallback() {
+        deviceCallback?.let {
+            runCatching { audioManager.unregisterAudioDeviceCallback(it) }
+            deviceCallback = null
         }
     }
 
     private fun registerScoReceiver() {
         if (scoReceiver != null) return
-
         scoReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 val state = intent?.getIntExtra(
                     AudioManager.EXTRA_SCO_AUDIO_STATE,
                     AudioManager.SCO_AUDIO_STATE_DISCONNECTED
                 )
-
-                logger.i(TAG, "=== SCO state broadcast received: $state ===")
-
                 when (state) {
-                    AudioManager.SCO_AUDIO_STATE_CONNECTED -> {
-                        logger.d(TAG, "SCO connected - car mode active")
-                        _scoState.value = ScoState.CONNECTED
-                    }
-                    AudioManager.SCO_AUDIO_STATE_DISCONNECTED -> {
-                        logger.d(TAG, "SCO disconnected")
-                        if (_isActive.value) {
-                            _scoState.value = ScoState.DISCONNECTED
-                        }
-                    }
-                    AudioManager.SCO_AUDIO_STATE_CONNECTING -> {
-                        logger.d(TAG, "SCO connecting...")
-                        _scoState.value = ScoState.CONNECTING
-                    }
-                    AudioManager.SCO_AUDIO_STATE_ERROR -> {
-                        logger.e(TAG, "SCO error")
-                        _scoState.value = ScoState.ERROR
-                    }
+                    AudioManager.SCO_AUDIO_STATE_CONNECTED -> _scoState.value = ScoState.CONNECTED
+                    AudioManager.SCO_AUDIO_STATE_DISCONNECTED -> if (_isActive.value) _scoState.value = ScoState.DISCONNECTED
+                    AudioManager.SCO_AUDIO_STATE_CONNECTING -> _scoState.value = ScoState.CONNECTING
+                    AudioManager.SCO_AUDIO_STATE_ERROR -> _scoState.value = ScoState.ERROR
                 }
             }
         }
-
         val filter = IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.registerReceiver(scoReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -175,44 +204,27 @@ class BluetoothScoManager @Inject constructor(
 
     private fun unregisterScoReceiver() {
         scoReceiver?.let {
-            try {
-                context.unregisterReceiver(it)
-            } catch (e: Exception) {
-                logger.w(TAG, "Error unregistering SCO receiver: ${e.message}")
-            }
+            runCatching { context.unregisterReceiver(it) }
             scoReceiver = null
         }
     }
 
-    /**
-     * Check if Bluetooth SCO is available on this device.
-     */
-    fun isBluetoothScoAvailable(): Boolean {
-        return audioManager.isBluetoothScoAvailableOffCall
-    }
+    fun isBluetoothScoAvailable(): Boolean = findBluetoothScoDevice() != null
 
-    /**
-     * Start playing silent audio to keep SCO connection alive.
-     * Use this when mic is off but you want to maintain the Bluetooth connection.
-     */
     override fun startKeepalive() {
         if (playingSilence || !_isActive.value) return
-
         logger.d(TAG, "Starting silent audio to keep SCO alive")
         playingSilence = true
 
         silentAudioThread = thread(name = "SilentAudioThread") {
-            // Track is local to the thread so a quick stop/start can't race two
-            // threads onto the same instance
             var track: AudioTrack? = null
             try {
-                val sampleRate = 8000 // Low sample rate for SCO
+                val sampleRate = 8000
                 val bufferSize = AudioTrack.getMinBufferSize(
                     sampleRate,
                     AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT
                 )
-
                 track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
@@ -232,41 +244,28 @@ class BluetoothScoManager @Inject constructor(
                     .build()
 
                 track.play()
-
-                // Buffer of silence (zeros)
                 val silentBuffer = ByteArray(bufferSize)
-
                 while (playingSilence && track.state == AudioTrack.STATE_INITIALIZED) {
                     track.write(silentBuffer, 0, silentBuffer.size)
                 }
-
-                logger.d(TAG, "Silent audio stopped")
             } catch (e: Exception) {
                 logger.e(TAG, "Error playing silent audio", e)
             } finally {
-                try {
-                    track?.stop()
-                } catch (_: Exception) {
-                }
-                track?.release()
+                runCatching { track?.stop() }
+                runCatching { track?.release() }
             }
         }
     }
 
-    /**
-     * Stop playing silent audio.
-     */
     override fun stopKeepalive() {
         if (!playingSilence) return
-
-        logger.d(TAG, "Stopping silent audio")
         playingSilence = false
-        silentAudioThread?.join(500)
+        val t = silentAudioThread
         silentAudioThread = null
+        t?.interrupt()
     }
 
     override fun destroy() {
-        stopKeepalive()
         stop()
     }
 }
