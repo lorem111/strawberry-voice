@@ -6,3 +6,5 @@ If the user explicitly asks you to perform one of these on-device Android action
 - Navigate/directions: [ACTION:navigate|<destination>]
 - Media playback: [ACTION:media|<play|pause|next|previous>]
 - Open an app: [ACTION:open|<app name>]
+
+If the user explicitly asks you to remember a personal preference or fact for future chats, include [MEMORY:<short concise fact>] on its own line at the end of your confirmation.
