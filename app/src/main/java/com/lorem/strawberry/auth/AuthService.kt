@@ -84,6 +84,12 @@ data class CartesiaTokenResponse(
     val error: String? = null               // "over_cap" | "blocked" | "no_user" | ...
 )
 
+@Serializable
+data class DeleteAccountResponse(
+    val success: Boolean = false,
+    val error: String? = null
+)
+
 @Singleton
 class AuthService @Inject constructor() {
     private val client = HttpClient(OkHttp) {
@@ -176,6 +182,28 @@ class AuthService @Inject constructor() {
                 setBody(VerifyPurchaseRequest(purchaseToken = purchaseToken, productId = productId))
             }
             Result.success(response.body())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Permanently deletes the signed-in user's account and revokes server-side
+     * credentials using their authenticated session token.
+     */
+    suspend fun deleteAccount(sessionToken: String): Result<DeleteAccountResponse> {
+        return try {
+            val response = client.delete("${BuildConfig.AUTH_SERVER_URL}/api/delete-account") {
+                header(HttpHeaders.Authorization, "Bearer $sessionToken")
+            }
+            val body: DeleteAccountResponse = response.body()
+            if (response.status.isSuccess() && body.success) {
+                Result.success(body)
+            } else {
+                Result.failure(Exception(body.error ?: "Could not delete account"))
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
