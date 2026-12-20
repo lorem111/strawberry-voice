@@ -41,6 +41,8 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -73,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -103,9 +106,13 @@ fun AssistantScreen(
     onConnectivityRestored: () -> Unit = {},
     autoStartListening: Boolean = false,
     listenTrigger: Int = 0,
+    sharedText: String? = null,
+    sharedImageUri: Uri? = null,
+    onSharedContentConsumed: () -> Unit = {},
     viewModel: AssistantViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    val audioLevel by viewModel.audioLevel.collectAsState()
     val chats by viewModel.chats.collectAsState()
     val activeChatId by viewModel.activeChatId.collectAsState()
     val pendingImagePaths by viewModel.pendingImagePaths.collectAsState()
@@ -120,6 +127,7 @@ fun AssistantScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
+    var composerText by rememberSaveable { mutableStateOf("") }
     var guestBannerDismissed by rememberSaveable { mutableStateOf(false) }
     var didInitialPermissionPrompt by rememberSaveable { mutableStateOf(false) }
     var didInitialAutoListen by rememberSaveable { mutableStateOf(false) }
@@ -200,9 +208,21 @@ fun AssistantScreen(
         }
     }
 
+    // Handle incoming Android Share Sheet text / images cleanly
+    LaunchedEffect(sharedText, sharedImageUri) {
+        if (!sharedText.isNullOrBlank() || sharedImageUri != null) {
+            if (uiState.isListening) viewModel.stopListening()
+            sharedImageUri?.let { viewModel.attachImage(it) }
+            sharedText?.trim()?.takeIf { it.isNotEmpty() }?.let { incoming ->
+                composerText = if (composerText.isBlank()) incoming else "$composerText\n$incoming"
+            }
+            onSharedContentConsumed()
+        }
+    }
+
     // Auto-start listening once on fresh launch when empty (or explicit voice launch)
     LaunchedEffect(hasPermission, autoStartListening) {
-        if (hasPermission && !didInitialAutoListen) {
+        if (hasPermission && !didInitialAutoListen && sharedText == null && sharedImageUri == null) {
             if (autoStartListening || (!uiState.isListening && uiState.messages.isEmpty())) {
                 didInitialAutoListen = true
                 viewModel.startListening()
@@ -413,9 +433,6 @@ fun AssistantScreen(
                 MessagesList(
                     messages = uiState.messages,
                     activeChatId = activeChatId,
-                    isListening = uiState.isListening,
-                    isSpeaking = uiState.isSpeaking,
-                    audioLevel = uiState.audioLevel,
                     onSelectPrompt = {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         viewModel.sendMessage(it)
@@ -486,7 +503,7 @@ fun AssistantScreen(
                             VoiceWaveform(
                                 isListening = uiState.isListening,
                                 isSpeaking = uiState.isSpeaking,
-                                audioLevel = uiState.audioLevel,
+                                audioLevel = audioLevel,
                                 maxHeight = 22.dp,
                                 barWidth = 3.dp
                             )
@@ -563,11 +580,49 @@ fun AssistantScreen(
                     }
                 }
 
+                // Smart contextual follow-up chips (shown when idle after a reply)
+                AnimatedVisibility(
+                    visible = !uiState.isThinking &&
+                        !uiState.isListening &&
+                        uiState.followUpSuggestions.isNotEmpty()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        uiState.followUpSuggestions.forEach { chip ->
+                            Surface(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    viewModel.sendMessage(chip)
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            ) {
+                                Text(
+                                    text = chip,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // Floating Claude/ChatGPT/Gemini-style composer pill
                 ComposerPillBar(
+                    text = composerText,
+                    onTextChange = { composerText = it },
                     isListening = uiState.isListening,
                     isThinking = uiState.isThinking,
-                    audioLevel = uiState.audioLevel,
+                    audioLevel = audioLevel,
                     hasPermission = hasPermission,
                     pendingImagePaths = pendingImagePaths,
                     onSendMessage = {
@@ -859,6 +914,8 @@ private fun ChatDrawer(
 
 @Composable
 private fun ComposerPillBar(
+    text: String,
+    onTextChange: (String) -> Unit,
     isListening: Boolean,
     isThinking: Boolean,
     audioLevel: Float,
@@ -872,12 +929,38 @@ private fun ComposerPillBar(
     onStopListening: () -> Unit,
     onRequestPermission: () -> Unit
 ) {
-    var text by rememberSaveable { mutableStateOf("") }
+    val context = LocalContext.current
+    var showAttachMenu by remember { mutableStateOf(false) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
 
     val imagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(maxItems = 4)
     ) { uris ->
         uris.forEach(onAttachImage)
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingCameraUri
+        pendingCameraUri = null
+        if (success && uri != null) {
+            onAttachImage(uri)
+        }
+    }
+
+    fun launchCameraCapture() {
+        runCatching {
+            val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+            val photoFile = File(dir, "capture_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                photoFile
+            )
+            pendingCameraUri = uri
+            cameraLauncher.launch(uri)
+        }
     }
 
     Column(
@@ -933,22 +1016,58 @@ private fun ComposerPillBar(
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(
-                    onClick = {
-                        if (isListening) onStopListening()
-                        imagePicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                Box {
+                    IconButton(
+                        onClick = {
+                            if (isListening) onStopListening()
+                            showAttachMenu = true
+                        },
+                        enabled = pendingImagePaths.size < 4,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Add,
+                            contentDescription = "Attach photo or take picture",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
                         )
-                    },
-                    enabled = pendingImagePaths.size < 4,
-                    modifier = Modifier.size(40.dp)
-                ) {
-                    Icon(
-                        Icons.Default.Add,
-                        contentDescription = "Attach image",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(22.dp)
-                    )
+                    }
+                    DropdownMenu(
+                        expanded = showAttachMenu,
+                        onDismissRequest = { showAttachMenu = false },
+                        modifier = Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Take photo", color = MaterialTheme.colorScheme.onSurface) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.PhotoCamera,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurface
+                                )
+                            },
+                            onClick = {
+                                showAttachMenu = false
+                                launchCameraCapture()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Photo library", color = MaterialTheme.colorScheme.onSurface) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.PhotoLibrary,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurface
+                                )
+                            },
+                            onClick = {
+                                showAttachMenu = false
+                                imagePicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            }
+                        )
+                    }
                 }
 
                 Box(
@@ -970,7 +1089,7 @@ private fun ComposerPillBar(
                             if (isListening && next.isNotEmpty()) {
                                 onStopListening()
                             }
-                            text = next
+                            onTextChange(next)
                         },
                         maxLines = 4,
                         textStyle = TextStyle(
@@ -1011,7 +1130,7 @@ private fun ComposerPillBar(
                         FilledIconButton(
                             onClick = {
                                 onSendMessage(text)
-                                text = ""
+                                onTextChange("")
                             },
                             modifier = Modifier.size(40.dp),
                             colors = IconButtonDefaults.filledIconButtonColors(
@@ -1058,9 +1177,6 @@ private fun ComposerPillBar(
 fun MessagesList(
     messages: List<Message>,
     activeChatId: Long? = null,
-    isListening: Boolean = false,
-    isSpeaking: Boolean = false,
-    audioLevel: Float = 0f,
     onSelectPrompt: (String) -> Unit = {},
     onSpeakMessage: (String) -> Unit = {},
     onRegenerate: () -> Unit = {},

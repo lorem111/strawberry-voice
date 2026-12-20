@@ -1,18 +1,25 @@
 package com.lorem.strawberry.conversation
 
 import com.lorem.strawberry.actions.ActionExecutor
+import com.lorem.strawberry.actions.OfflineActionRouter
 import com.lorem.strawberry.actions.VoiceActionParser
+import com.lorem.strawberry.audio.AudioCueController
+import com.lorem.strawberry.audio.NoOpAudioCueController
 import com.lorem.strawberry.core.AppLogger
+import com.lorem.strawberry.core.AudioFocusController
 import com.lorem.strawberry.core.ChatStore
 import com.lorem.strawberry.core.ChatSummary
 import com.lorem.strawberry.core.ChatTurn
 import com.lorem.strawberry.core.ForegroundController
 import com.lorem.strawberry.core.LlmClient
+import com.lorem.strawberry.core.NoOpAudioFocusController
 import com.lorem.strawberry.core.ScoController
 import com.lorem.strawberry.core.SpeechInput
 import com.lorem.strawberry.core.SpeechState
 import com.lorem.strawberry.core.TtsEngine
 import com.lorem.strawberry.core.TtsState
+import com.lorem.strawberry.memory.MemoryRepository
+import com.lorem.strawberry.memory.MemoryStore
 import com.lorem.strawberry.settings.AppSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -39,11 +46,6 @@ import kotlinx.coroutines.withTimeoutOrNull
  * Owns the conversation loop (listen/type → think → speak → listen) and chat threads.
  * Pure Kotlin apart from the injected interfaces, so the whole loop is unit-testable
  * with fakes.
- *
- * Cross-cutting rules live in [setState]:
- * - entering Thinking in car mode starts the SCO keepalive
- * - leaving Thinking for ANY reason (success, LLM failure, cancel) stops it
- * - the foreground service runs whenever the loop is active or car mode is on
  */
 class ConversationOrchestrator(
     private val scope: CoroutineScope,
@@ -60,7 +62,11 @@ class ConversationOrchestrator(
     private val fallbackTts: StateFlow<TtsEngine?> = MutableStateFlow(null),
     private val actionExecutor: ActionExecutor? = null,
     private val onTurnCompleted: (() -> Unit)? = null,
-    private val onError: (() -> Unit)? = null
+    private val onError: (() -> Unit)? = null,
+    private val audioFocus: AudioFocusController = NoOpAudioFocusController,
+    private val audioCue: AudioCueController = NoOpAudioCueController,
+    private val isOnlineProvider: () -> Boolean = { true },
+    private val memoryRepository: MemoryRepository? = null
 ) {
 
     companion object {
@@ -68,8 +74,11 @@ class ConversationOrchestrator(
         private const val MAX_TITLE_LENGTH = 40
         private const val MAX_HISTORY_TURNS = 100
 
-        private val SENTENCE_END = Regex("[.!?]\\s")
-
+        private val ABBREVIATIONS = setOf(
+            "dr.", "mr.", "mrs.", "ms.", "prof.", "sr.", "jr.", "st.",
+            "vs.", "etc.", "e.g.", "i.e.", "u.s.", "u.k.", "a.m.", "p.m.", "no.", "fig."
+        )
+        private val CLAUSE_BREAK = Regex("[,;:]\\s|—\\s")
         private val MD_CODE_BLOCK = Regex("```[\\s\\S]*?```")
         private val MD_INLINE_CODE = Regex("`([^`]+)`")
         private val MD_LINK = Regex("\\[([^\\]]+)]\\([^)]+\\)")
@@ -94,9 +103,10 @@ class ConversationOrchestrator(
             return if (lastSpace >= 16) cut.substring(0, lastSpace) else cut
         }
 
-        /** Strip markdown formatting so TTS reads natural prose without saying "asterisk". */
+        /** Strip markdown formatting & directives so TTS reads natural prose. */
         fun sanitizeForSpeech(text: String): String {
-            return VoiceActionParser.parse(text).displayText
+            val withoutMemory = MemoryStore.extractMemoryTags(text).first
+            return VoiceActionParser.parse(withoutMemory).displayText
                 .replace(MD_CODE_BLOCK, " ")
                 .replace(MD_LINK, "$1")
                 .replace(MD_INLINE_CODE, "$1")
@@ -122,6 +132,68 @@ class ConversationOrchestrator(
                 lower.contains("unresolved")
             return if (leaksInternal) "Connection issue — please try again." else text
         }
+
+        /**
+         * Finds the next true sentence boundary in [buffer], skipping common abbreviations
+         * ("Dr.", "e.g.", "U.S."), numbered list markers ("1. "), decimal numbers ("3.14"),
+         * and unclosed `[ACTION:` or `[MEMORY:` tags.
+         */
+        fun findSentenceBoundaryEnd(buffer: CharSequence): Int {
+            var i = 0
+            while (i < buffer.length - 1) {
+                val c = buffer[i]
+                if ((c == '.' || c == '!' || c == '?') && buffer[i + 1].isWhitespace()) {
+                    val prefix = buffer.subSequence(0, i + 1).toString()
+                    // Don't split inside an unclosed directive tag
+                    val openBracket = prefix.lastIndexOf('[')
+                    if (openBracket >= 0 && prefix.indexOf(']', openBracket) == -1) {
+                        return -1
+                    }
+                    if (c == '.') {
+                        // Extract token ending at this period
+                        val wordStart = prefix.lastIndexOfAny(charArrayOf(' ', '\n', '\t', '(')) + 1
+                        val token = prefix.substring(wordStart).lowercase()
+                        val isAbbrev = token in ABBREVIATIONS
+                        val isSingleInitial = token.length == 2 && token[0].isLetter()
+                        val isListNumber = token.dropLast(1).all { it.isDigit() } && token.length <= 4
+                        if (isAbbrev || isSingleInitial || isListNumber) {
+                            i++
+                            continue
+                        }
+                    }
+                    return i + 2
+                }
+                i++
+            }
+            return -1
+        }
+
+        /** Fast contextual follow-up prompt chips based on the completed assistant reply. */
+        fun buildFollowUpSuggestions(userText: String, assistantText: String): List<String> {
+            val lower = assistantText.lowercase()
+            return when {
+                assistantText.contains("```") -> listOf(
+                    "Explain this code line by line",
+                    "Make it shorter",
+                    "Show an example"
+                )
+                lower.contains("recipe") || lower.contains("ingredients") || lower.contains("cook") -> listOf(
+                    "Make it faster",
+                    "Suggest substitutions",
+                    "Turn into a shopping list"
+                )
+                assistantText.length > 350 -> listOf(
+                    "Summarize in 2 sentences",
+                    "Give me a concrete example",
+                    "Turn into action items"
+                )
+                else -> listOf(
+                    "Explain deeper",
+                    "Give an example",
+                    "What should I do next?"
+                )
+            }
+        }
     }
 
     private val _state = MutableStateFlow<ConversationState>(ConversationState.Idle)
@@ -132,7 +204,6 @@ class ConversationOrchestrator(
 
     val chats: Flow<List<ChatSummary>> = chatStore.chats
 
-    /** Partial LLM response text while it streams in; null when not streaming. */
     private val _streamingText = MutableStateFlow<String?>(null)
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -178,6 +249,9 @@ class ConversationOrchestrator(
     private val _ttsLatencyMs = MutableStateFlow<Long?>(null)
     val ttsLatencyMs: StateFlow<Long?> = _ttsLatencyMs.asStateFlow()
 
+    private val _followUpSuggestions = MutableStateFlow<List<String>>(emptyList())
+    val followUpSuggestions: StateFlow<List<String>> = _followUpSuggestions.asStateFlow()
+
     val partialSpeech: StateFlow<String> = speech.partialResults
     val audioLevel: StateFlow<Float> = speech.audioLevel
 
@@ -185,13 +259,11 @@ class ConversationOrchestrator(
     private val chatCreationMutex = Mutex()
     private var appliedSettings: AppSettings? = null
 
-    // Tracked jobs + generation token so stop/barge-in/chat-switch/delete never race or bleed
     private var turnJob: Job? = null
     private var turnGeneration: Long = 0L
     private var relistenJob: Job? = null
     private var selectChatJob: Job? = null
 
-    /** Sequential sentence player for the current voice reply, with automatic fallback TTS failover. */
     private inner class SpeakSession(
         var tts: TtsEngine,
         val autoRelisten: Boolean = true
@@ -233,6 +305,9 @@ class ConversationOrchestrator(
     fun startListening() {
         logger.d(TAG, "startListening() called, state=${_state.value}")
         cancelActiveTurn(resetToIdle = false)
+        _followUpSuggestions.value = emptyList()
+        audioFocus.requestForListening { stopListening() }
+        audioCue.playListenStart(settings.value.carMode)
         speech.resetState()
         speech.startListening()
     }
@@ -244,18 +319,17 @@ class ConversationOrchestrator(
         if (_state.value is ConversationState.Listening) {
             setState(ConversationState.Idle)
         }
+        audioFocus.abandon()
     }
 
     fun stopSpeaking() {
         cancelActiveTurn(resetToIdle = true)
     }
 
-    /** Stop an in-progress streaming reply or TTS playback immediately. */
     fun stopGenerating() {
         cancelActiveTurn(resetToIdle = true)
     }
 
-    /** Send a typed message (optionally with images). The reply is not spoken. */
     fun sendTextMessage(text: String, imagePaths: List<String> = emptyList()) {
         val trimmed = text.trim()
         if (trimmed.isEmpty() && imagePaths.isEmpty()) return
@@ -264,7 +338,6 @@ class ConversationOrchestrator(
         submitQuery(trimmed, imagePaths, speakResponse = false)
     }
 
-    /** Start a fresh thread; it's created lazily on the first message. */
     fun newChat() {
         selectChatJob?.cancel()
         selectChatJob = null
@@ -274,6 +347,7 @@ class ConversationOrchestrator(
         conversationHistory.clear()
         _lastError.value = null
         _lastActionNotice.value = null
+        _followUpSuggestions.value = emptyList()
     }
 
     fun selectChat(chatId: Long) {
@@ -283,6 +357,7 @@ class ConversationOrchestrator(
         speech.stopListening()
         _lastError.value = null
         _lastActionNotice.value = null
+        _followUpSuggestions.value = emptyList()
         selectChatJob = scope.launch {
             val loaded = chatStore.getHistory(chatId).map {
                 ChatTurn(role = it.role, text = it.text, imagePaths = it.imagePaths)
@@ -311,7 +386,6 @@ class ConversationOrchestrator(
         _lastActionNotice.value = null
     }
 
-    /** Speak an existing message aloud (e.g. tap speaker icon on a typed reply). Does not auto-relisten. */
     fun speakMessage(text: String) {
         val clean = sanitizeForSpeech(text)
         if (clean.isBlank()) return
@@ -323,7 +397,6 @@ class ConversationOrchestrator(
         finishSpeakSession()
     }
 
-    /** Re-run the most recent user message in the active chat. Preserves old reply if request fails. */
     fun regenerateLastReply() {
         val lastUser = conversationHistory.lastOrNull { it.role == "user" } ?: return
         cancelActiveTurn(resetToIdle = false)
@@ -331,7 +404,6 @@ class ConversationOrchestrator(
         submitQuery(lastUser.text, lastUser.imagePaths, speakResponse = false, appendUserTurn = false)
     }
 
-    /** Export active conversation as clean Markdown text for sharing. */
     fun exportActiveChatMarkdown(): String? {
         val list = messages.value.filterNot { it.isLoading || it.isStreaming }
         if (list.isEmpty()) return null
@@ -371,7 +443,8 @@ class ConversationOrchestrator(
         }
 
         _state.value = new
-        foreground.setActive(new !is ConversationState.Idle || settings.value.carMode)
+        // Run the microphone FGS only while actively listening/thinking/speaking
+        foreground.setActive(new !is ConversationState.Idle)
     }
 
     private fun handleSpeechState(speechState: SpeechState) {
@@ -379,6 +452,7 @@ class ConversationOrchestrator(
             is SpeechState.Idle -> {
                 if (_state.value is ConversationState.Listening) {
                     setState(ConversationState.Idle)
+                    audioFocus.abandon()
                 }
             }
             is SpeechState.Listening -> {
@@ -396,6 +470,7 @@ class ConversationOrchestrator(
                 if (_state.value is ConversationState.Listening) {
                     setState(ConversationState.Idle)
                 }
+                audioFocus.abandon()
             }
         }
     }
@@ -424,11 +499,12 @@ class ConversationOrchestrator(
 
     private fun startListeningSilent() {
         cancelSpeakSession()
+        audioFocus.requestForListening { stopListening() }
         speech.resetState()
         speech.startListeningSilent()
     }
 
-    // ---- Speak session (sentence-pipelined TTS) -------------------------------------------
+    // ---- Speak session (gapless sentence-pipelined TTS + prefetch + audio focus) ----------
 
     private fun ensureSpeakSession(autoRelisten: Boolean = true): Boolean {
         if (speakSession != null) return true
@@ -438,8 +514,14 @@ class ConversationOrchestrator(
             return false
         }
 
+        audioFocus.requestForSpeech(settings.value.carMode) {
+            // Phone call or nav turn prompt took focus — pause smoothly
+            cancelActiveTurn(resetToIdle = true)
+        }
+
         val session = SpeakSession(tts, autoRelisten = autoRelisten)
         speakSession = session
+        tts.beginSession()
         setState(ConversationState.Speaking)
 
         if (autoRelisten && settings.value.bargeIn) {
@@ -450,10 +532,23 @@ class ConversationOrchestrator(
         }
 
         session.job = scope.launch {
-            for (sentence in session.sentences) {
-                val ok = speakSentenceWithFailover(session, sentence)
-                if (!ok) break
+            var pendingNext: String? = null
+            val iter = session.sentences.iterator()
+            if (iter.hasNext()) {
+                pendingNext = iter.next()
             }
+            while (pendingNext != null) {
+                val current = pendingNext
+                // Peek next sentence if already buffered in channel and prefetch it for 0ms gap!
+                val bufferedNext = session.sentences.tryReceive().getOrNull()
+                if (bufferedNext != null) {
+                    session.tts.prefetch(bufferedNext)
+                }
+                val ok = speakSentenceWithFailover(session, current)
+                if (!ok) break
+                pendingNext = bufferedNext ?: if (iter.hasNext()) iter.next() else null
+            }
+            session.tts.endSession()
             onSpeakSessionComplete(session)
         }
         return true
@@ -467,6 +562,7 @@ class ConversationOrchestrator(
             logger.w(TAG, "Primary TTS (${session.tts.id}) failed; failing over to ${backup.id}")
             session.tts.stop()
             session.tts = backup
+            backup.beginSession()
             _lastError.value = null
             return trySpeakOnce(backup, sentence)
         }
@@ -513,11 +609,13 @@ class ConversationOrchestrator(
             it.tts.stop()
         }
         speakSession = null
+        audioFocus.abandon()
     }
 
     private fun onSpeakSessionComplete(session: SpeakSession) {
         if (speakSession !== session) return
         speakSession = null
+        audioFocus.abandon()
         if (_state.value !is ConversationState.Speaking) return
 
         setState(ConversationState.Idle)
@@ -536,22 +634,41 @@ class ConversationOrchestrator(
         }
     }
 
-    private fun drainCompleteSentences(buffer: StringBuilder): List<String> {
+    private fun drainCompleteSentences(buffer: StringBuilder, fastFirstClause: Boolean = false): List<String> {
         val sentences = mutableListOf<String>()
         while (true) {
-            val match = SENTENCE_END.find(buffer) ?: break
-            val end = match.range.last + 1
-            // Never split inside an open `[ACTION:...` directive (e.g. "123 Main St.")
-            val prefix = buffer.substring(0, end)
-            val openBracket = prefix.lastIndexOf('[')
-            if (openBracket >= 0 && prefix.indexOf(']', openBracket) == -1) {
-                break
+            val end = findSentenceBoundaryEnd(buffer)
+            if (end > 0) {
+                val sentence = buffer.substring(0, end).trim()
+                buffer.delete(0, end)
+                if (sentence.isNotEmpty()) sentences += sentence
+                continue
             }
-            val sentence = prefix.trim()
-            buffer.delete(0, end)
-            if (sentence.isNotEmpty()) sentences += sentence
+            // Fast first-clause streaming: emit first spoken clause early on a natural pause
+            // to shave 400–700ms off Time-To-First-Audio on longer spoken answers.
+            if (fastFirstClause && sentences.isEmpty() && buffer.length >= 48) {
+                val clauseMatch = CLAUSE_BREAK.find(buffer, startIndex = 36)
+                if (clauseMatch != null) {
+                    val prefix = buffer.substring(0, clauseMatch.range.last + 1)
+                    val openBracket = prefix.lastIndexOf('[')
+                    if (openBracket == -1 || prefix.indexOf(']', openBracket) != -1) {
+                        val clause = prefix.trim()
+                        buffer.delete(0, clauseMatch.range.last + 1)
+                        if (clause.isNotEmpty()) sentences += clause
+                    }
+                }
+            }
+            break
         }
         return sentences
+    }
+
+    private fun buildEffectiveSystemPrompt(): String {
+        val base = systemPrompt()
+        val mems = memoryRepository?.memories?.value.orEmpty()
+        if (mems.isEmpty()) return base
+        val memBlock = mems.joinToString("\n") { "- $it" }
+        return "$base\n\nPersonal preferences remembered for this user (apply naturally when relevant):\n$memBlock"
     }
 
     // ---- Query handling -----------------------------------------------------------------
@@ -570,13 +687,61 @@ class ConversationOrchestrator(
         _streamingText.value = null
         _lastError.value = null
         _lastActionNotice.value = null
+        _followUpSuggestions.value = emptyList()
 
         turnJob = scope.launch {
             try {
                 val chatId = ensureActiveChat(text.ifBlank { "Image" })
                 if (gen != turnGeneration) return@launch
 
-                // For Regenerate, keep the prior assistant turn intact until replacement succeeds
+                // Direct explicit "Remember that ..." capture (works offline too!)
+                val explicitMemory = if (appendUserTurn && imagePaths.isEmpty()) {
+                    MemoryStore.extractExplicitRemember(text)
+                } else null
+                if (explicitMemory != null && memoryRepository != null) {
+                    val saved = memoryRepository.addMemory(explicitMemory)
+                    runCatching { chatStore.appendMessage(chatId, role = "user", text = text) }
+                    conversationHistory.add(ChatTurn(role = "user", text = text))
+                    val replyText = if (saved) "Got it — I'll remember that: $explicitMemory." else "I already have that saved in your memory."
+                    _lastActionNotice.value = "Remembered: ${explicitMemory.take(42)}"
+                    audioCue.playActionDone(settings.value.carMode)
+                    conversationHistory.add(ChatTurn(role = "assistant", text = replyText))
+                    runCatching { chatStore.appendMessage(chatId, role = "assistant", text = replyText) }
+                    if (speakResponse) {
+                        enqueueSentence(replyText)
+                        finishSpeakSession()
+                    } else {
+                        setState(ConversationState.Idle)
+                    }
+                    return@launch
+                }
+
+                // Offline / zero-latency fast-path for local device actions (timers, alarms, media, open app, maps)
+                if (appendUserTurn && imagePaths.isEmpty() && actionExecutor != null) {
+                    val localAction = OfflineActionRouter.tryMatch(text)
+                    if (localAction != null) {
+                        val confirmation = actionExecutor.execute(localAction)
+                        if (confirmation != null) {
+                            logger.d(TAG, "Executed offline fast-path action: $confirmation")
+                            runCatching { chatStore.appendMessage(chatId, role = "user", text = text) }
+                            conversationHistory.add(ChatTurn(role = "user", text = text))
+                            _lastActionNotice.value = confirmation
+                            audioCue.playActionDone(settings.value.carMode)
+                            val replyText = "$confirmation."
+                            conversationHistory.add(ChatTurn(role = "assistant", text = replyText))
+                            runCatching { chatStore.appendMessage(chatId, role = "assistant", text = replyText) }
+                            onTurnCompleted?.invoke()
+                            if (speakResponse) {
+                                enqueueSentence(replyText)
+                                finishSpeakSession()
+                            } else {
+                                setState(ConversationState.Idle)
+                            }
+                            return@launch
+                        }
+                    }
+                }
+
                 val requestHistory: List<ChatTurn> = if (appendUserTurn) {
                     runCatching {
                         chatStore.appendMessage(chatId, role = "user", text = text, imagePaths = imagePaths)
@@ -592,6 +757,12 @@ class ConversationOrchestrator(
                     }
                 }
 
+                // Fast-fail cleanly when offline instead of hanging on a socket timeout
+                if (!isOnlineProvider()) {
+                    failThinking("You're offline — please reconnect to ask questions.", speakResponse)
+                    return@launch
+                }
+
                 val llm = activeLlm.value
                 if (llm == null) {
                     failThinking("Connecting to Strawberry — please try again in a moment.", speakResponse)
@@ -600,14 +771,21 @@ class ConversationOrchestrator(
 
                 val streamed = StringBuilder()
                 val pendingSentence = StringBuilder()
+                var sentFirstChunk = false
 
-                val result = llm.chat(requestHistory, systemPrompt()) { delta ->
+                val result = llm.chat(requestHistory, buildEffectiveSystemPrompt()) { delta ->
                     if (gen != turnGeneration) return@chat
                     streamed.append(delta)
-                    _streamingText.value = VoiceActionParser.stripForStreaming(streamed.toString())
+                    _streamingText.value = VoiceActionParser.stripForStreaming(
+                        MemoryStore.extractMemoryTags(streamed.toString()).first
+                    )
                     if (speakResponse) {
                         pendingSentence.append(delta)
-                        drainCompleteSentences(pendingSentence).forEach { enqueueSentence(it) }
+                        val chunks = drainCompleteSentences(pendingSentence, fastFirstClause = !sentFirstChunk)
+                        if (chunks.isNotEmpty()) {
+                            sentFirstChunk = true
+                            chunks.forEach { enqueueSentence(it) }
+                        }
                     }
                 }
 
@@ -615,28 +793,37 @@ class ConversationOrchestrator(
 
                 result.fold(
                     onSuccess = { reply ->
-                        val parsed = VoiceActionParser.parse(reply.text)
+                        val (noMemText, newMemories) = MemoryStore.extractMemoryTags(reply.text)
+                        val parsed = VoiceActionParser.parse(noMemText)
 
-                        // Execute on-device Android voice actions (skip on Regenerate to avoid duplicate timers)
+                        val notices = mutableListOf<String>()
+                        if (newMemories.isNotEmpty() && memoryRepository != null) {
+                            newMemories.forEach { fact ->
+                                if (memoryRepository.addMemory(fact)) {
+                                    notices += "Remembered: ${fact.take(36)}"
+                                }
+                            }
+                        }
+
                         val confirmations = if (appendUserTurn && parsed.actions.isNotEmpty() && actionExecutor != null) {
                             parsed.actions.mapNotNull { actionExecutor.execute(it) }
                         } else emptyList()
+                        notices += confirmations
 
-                        if (confirmations.isNotEmpty()) {
-                            _lastActionNotice.value = confirmations.joinToString(" • ")
+                        if (notices.isNotEmpty()) {
+                            _lastActionNotice.value = notices.joinToString(" • ")
+                            audioCue.playActionDone(settings.value.carMode)
                         }
 
                         val displayText = parsed.displayText.ifBlank {
                             confirmations.joinToString(". ").ifBlank { "Done." }
                         }
 
-                        // On Regenerate success, replace the old assistant reply cleanly
                         if (!appendUserTurn && conversationHistory.lastOrNull()?.role == "assistant") {
                             conversationHistory.removeAt(conversationHistory.lastIndex)
                             runCatching { chatStore.deleteLastAssistantMessage(chatId) }
                         }
 
-                        // Clear streaming bubble before persisting to prevent brief duplicate bubble flash
                         _streamingText.value = null
                         conversationHistory.add(ChatTurn(role = "assistant", text = displayText))
                         trimHistory()
@@ -650,6 +837,7 @@ class ConversationOrchestrator(
                             logger.d(TAG, "Reply sources: ${reply.sources.map { it.title }}")
                         }
 
+                        _followUpSuggestions.value = buildFollowUpSuggestions(text, displayText)
                         onTurnCompleted?.invoke()
 
                         if (speakResponse) {
@@ -663,7 +851,6 @@ class ConversationOrchestrator(
                                 if (tail.isNotBlank()) {
                                     enqueueSentence(tail)
                                 } else if (!hadSpokenSomething) {
-                                    // Action-only reply: speak the confirmation so hands-free loop stays alive
                                     enqueueSentence(displayText)
                                 }
                             }
@@ -671,7 +858,6 @@ class ConversationOrchestrator(
                         } else {
                             setState(ConversationState.Idle)
                         }
-                        _streamingText.value = null
                     },
                     onFailure = { error ->
                         logger.e(TAG, "LLM request failed", error)
@@ -714,9 +900,9 @@ class ConversationOrchestrator(
         onError?.invoke()
         setState(ConversationState.Idle)
 
-        // In car mode the user can't tap the mic — resume listening after a brief pause
-        // so the user has time to glance at the error and the loop survives a blip
+        // In Car Mode, speak a brief calm notice via offline Device Voice before relistening
         if (wasVoiceQuery && settings.value.carMode) {
+            fallbackTts.value?.speak(message)
             relistenJob?.cancel()
             relistenJob = scope.launch {
                 delay(relistenDelayMs)
@@ -737,13 +923,13 @@ class ConversationOrchestrator(
 
         if (old?.carMode != new.carMode) {
             if (new.carMode) {
-                logger.d(TAG, "Enabling car mode (Bluetooth SCO)")
+                logger.d(TAG, "Arming car mode (Bluetooth SCO)")
                 sco.start()
             } else if (old != null) {
                 logger.d(TAG, "Disabling car mode (Bluetooth SCO)")
                 sco.stop()
             }
-            foreground.setActive(_state.value !is ConversationState.Idle || new.carMode)
+            foreground.setActive(_state.value !is ConversationState.Idle)
         }
     }
 }

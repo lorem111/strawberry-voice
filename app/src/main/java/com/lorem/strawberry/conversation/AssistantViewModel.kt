@@ -22,15 +22,16 @@ data class AssistantUiState(
     val isSpeaking: Boolean = false,
     val isThinking: Boolean = false,
     val partialSpeech: String = "",
-    val audioLevel: Float = 0f,
     val error: String? = null,
     val actionNotice: String? = null,
-    val ttsLatencyMs: Long? = null
+    val ttsLatencyMs: Long? = null,
+    val followUpSuggestions: List<String> = emptyList()
 )
 
 /**
  * Thin UI adapter: maps the orchestrator's state to AssistantUiState and forwards intents.
- * All conversation logic lives in [ConversationOrchestrator].
+ * [audioLevel] is exposed as its own StateFlow so 30fps waveform updates never recompose
+ * the message list.
  */
 @HiltViewModel
 class AssistantViewModel @Inject constructor(
@@ -40,6 +41,9 @@ class AssistantViewModel @Inject constructor(
 ) : ViewModel() {
 
     val isOnline: StateFlow<Boolean> = connectivityObserver.isOnline
+
+    /** Dedicated high-frequency audio level stream isolated from main UI state. */
+    val audioLevel: StateFlow<Float> = orchestrator.audioLevel
 
     private val coreState = combine(
         orchestrator.state,
@@ -61,10 +65,10 @@ class AssistantViewModel @Inject constructor(
 
     val uiState: StateFlow<AssistantUiState> = combine(
         coreState,
-        orchestrator.audioLevel,
-        orchestrator.lastActionNotice
-    ) { base, level, notice ->
-        base.copy(audioLevel = level, actionNotice = notice)
+        orchestrator.lastActionNotice,
+        orchestrator.followUpSuggestions
+    ) { base, notice, followUps ->
+        base.copy(actionNotice = notice, followUpSuggestions = followUps)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AssistantUiState())
 
     val chats: StateFlow<List<ChatSummary>> = orchestrator.chats
@@ -72,7 +76,6 @@ class AssistantViewModel @Inject constructor(
 
     val activeChatId: StateFlow<Long?> = orchestrator.activeChatId
 
-    /** Local paths of images attached to the next message, in the order added. */
     private val _pendingImagePaths = MutableStateFlow<List<String>>(emptyList())
     val pendingImagePaths: StateFlow<List<String>> = _pendingImagePaths.asStateFlow()
 
