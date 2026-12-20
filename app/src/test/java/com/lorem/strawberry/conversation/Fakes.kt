@@ -171,6 +171,13 @@ class FakeChatStore : ChatStore {
         chatsFlow.value = chatsFlow.value.filterNot { it.id == chatId }
         messageFlows.remove(chatId)
     }
+
+    override suspend fun adoptGuestChatsToCurrentOwner() {}
+
+    override suspend fun deleteAllChatsForCurrentOwner() {
+        chatsFlow.value = emptyList()
+        messageFlows.clear()
+    }
 }
 
 class FakeForeground : ForegroundController {

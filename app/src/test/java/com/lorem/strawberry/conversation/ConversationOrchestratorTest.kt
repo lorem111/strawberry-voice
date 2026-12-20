@@ -1,10 +1,13 @@
 package com.lorem.strawberry.conversation
 
+import com.lorem.strawberry.actions.ActionExecutor
+import com.lorem.strawberry.actions.OfflineActionRouter
 import com.lorem.strawberry.actions.VoiceAction
 import com.lorem.strawberry.actions.VoiceActionParser
 import com.lorem.strawberry.core.LlmClient
 import com.lorem.strawberry.core.LlmReply
 import com.lorem.strawberry.core.TtsEngine
+import com.lorem.strawberry.memory.MemoryStore
 import com.lorem.strawberry.settings.AppSettings
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -459,5 +462,113 @@ class ConversationOrchestratorTest {
         assertEquals(2, orchestrator.messages.value.size)
         assertEquals("question", orchestrator.messages.value[0].content)
         assertEquals("better answer", orchestrator.messages.value[1].content)
+    }
+
+    @Test
+    fun `offline action router matches timers, media, navigation, and ignores chat`() {
+        assertEquals(
+            VoiceAction.SetTimer(300, "pasta"),
+            OfflineActionRouter.tryMatch("Set a 5 minute timer for pasta")
+        )
+        assertEquals(
+            VoiceAction.SetAlarm(7, 30, "gym"),
+            OfflineActionRouter.tryMatch("Set an alarm for 7:30 am for gym")
+        )
+        assertEquals(
+            VoiceAction.MediaControl("pause"),
+            OfflineActionRouter.tryMatch("pause music")
+        )
+        assertEquals(
+            VoiceAction.Navigate("home"),
+            OfflineActionRouter.tryMatch("navigate to home")
+        )
+        assertEquals(
+            VoiceAction.OpenApp("Spotify"),
+            OfflineActionRouter.tryMatch("open Spotify")
+        )
+        assertNull(OfflineActionRouter.tryMatch("explain quantum computing simply"))
+    }
+
+    @Test
+    fun `smart sentence splitter skips abbreviations and decimals`() = runTest {
+        activeLlm.value = FakeLlm(
+            Result.success(LlmReply("Dr. Smith paid 3.14 dollars on St. Patrick's Day. Everything worked great!"))
+        )
+        createOrchestrator()
+
+        speech.emitResult("test abbreviations")
+        runCurrent()
+
+        assertEquals(listOf("Dr. Smith paid 3.14 dollars on St. Patrick's Day."), tts.spoken)
+        tts.finishSpeaking()
+        runCurrent()
+        assertEquals(
+            listOf("Dr. Smith paid 3.14 dollars on St. Patrick's Day.", "Everything worked great!"),
+            tts.spoken
+        )
+    }
+
+    @Test
+    fun `memory parser extracts inline tags and explicit remember commands`() {
+        val (cleaned, facts) = MemoryStore.extractMemoryTags(
+            "Got it, I'll remember that!\n[MEMORY:User is vegetarian]"
+        )
+        assertEquals("Got it, I'll remember that!", cleaned)
+        assertEquals(listOf("User is vegetarian"), facts)
+
+        assertEquals(
+            "I prefer Celsius",
+            MemoryStore.extractExplicitRemember("Please remember that I prefer Celsius.")
+        )
+        assertNull(MemoryStore.extractExplicitRemember("What is the weather today?"))
+    }
+
+    @Test
+    fun `offline local action executes immediately without calling llm`() = runTest {
+        val llm = FakeLlm(Result.success(LlmReply("should not be called")))
+        activeLlm.value = llm
+        val executed = mutableListOf<VoiceAction>()
+        val orchestrator = ConversationOrchestrator(
+            scope = backgroundScope,
+            speech = speech,
+            sco = sco,
+            chatStore = chatStore,
+            activeTts = activeTts,
+            activeLlm = activeLlm,
+            settings = settings,
+            foreground = foreground,
+            logger = NoopLogger(),
+            systemPrompt = { "test" },
+            actionExecutor = object : ActionExecutor {
+                override fun execute(action: VoiceAction): String {
+                    executed += action
+                    return "Timer set for 5 minutes"
+                }
+            },
+            isOnlineProvider = { false }
+        )
+        runCurrent()
+
+        speech.emitResult("Set a 5 minute timer")
+        runCurrent()
+
+        assertEquals(0, llm.calls)
+        assertEquals(listOf(VoiceAction.SetTimer(300, "Strawberry timer")), executed)
+        assertEquals("Timer set for 5 minutes", orchestrator.lastActionNotice.value)
+        assertEquals(listOf("Timer set for 5 minutes."), tts.spoken)
+    }
+
+    @Test
+    fun `contextual follow-up suggestions appear after assistant reply`() = runTest {
+        activeLlm.value = FakeLlm(
+            Result.success(LlmReply("1. Boil water.\n2. Cook pasta for 8 minutes.\n3. Toss with olive oil."))
+        )
+        val orchestrator = createOrchestrator()
+
+        orchestrator.sendTextMessage("How do I make quick pasta?")
+        runCurrent()
+
+        assertTrue(orchestrator.followUpSuggestions.value.isNotEmpty())
+        assertTrue(orchestrator.followUpSuggestions.value.size <= 3)
     }
 }
