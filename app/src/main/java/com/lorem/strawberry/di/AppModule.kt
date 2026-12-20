@@ -4,6 +4,9 @@ import android.content.Context
 import androidx.room.Room
 import com.lorem.strawberry.actions.ActionExecutor
 import com.lorem.strawberry.actions.DeviceActionExecutor
+import com.lorem.strawberry.audio.AudioCueController
+import com.lorem.strawberry.audio.AudioCuePlayer
+import com.lorem.strawberry.audio.AudioFocusManager
 import com.lorem.strawberry.audio.BluetoothScoManager
 import com.lorem.strawberry.audio.SpeechRecognizerManager
 import com.lorem.strawberry.chat.ChatDao
@@ -14,11 +17,15 @@ import com.lorem.strawberry.conversation.ConversationOrchestrator
 import com.lorem.strawberry.conversation.ConversationServiceController
 import com.lorem.strawberry.core.AndroidAppLogger
 import com.lorem.strawberry.core.AppLogger
+import com.lorem.strawberry.core.AudioFocusController
 import com.lorem.strawberry.core.ChatStore
 import com.lorem.strawberry.core.ForegroundController
 import com.lorem.strawberry.core.ImageEncoder
 import com.lorem.strawberry.core.ScoController
 import com.lorem.strawberry.core.SpeechInput
+import com.lorem.strawberry.memory.MemoryRepository
+import com.lorem.strawberry.memory.MemoryStore
+import com.lorem.strawberry.network.ConnectivityObserver
 import com.lorem.strawberry.review.ReviewPromptManager
 import dagger.Binds
 import dagger.Module
@@ -55,6 +62,15 @@ abstract class BindingsModule {
 
     @Binds
     abstract fun bindActionExecutor(impl: DeviceActionExecutor): ActionExecutor
+
+    @Binds
+    abstract fun bindAudioFocusController(impl: AudioFocusManager): AudioFocusController
+
+    @Binds
+    abstract fun bindAudioCueController(impl: AudioCuePlayer): AudioCueController
+
+    @Binds
+    abstract fun bindMemoryRepository(impl: MemoryStore): MemoryRepository
 }
 
 @Module
@@ -70,7 +86,9 @@ object AppModule {
     @Provides
     @Singleton
     fun provideChatDatabase(@ApplicationContext context: Context): ChatDatabase =
-        Room.databaseBuilder(context, ChatDatabase::class.java, "chats.db").build()
+        Room.databaseBuilder(context, ChatDatabase::class.java, "chats.db")
+            .addMigrations(ChatDatabase.MIGRATION_1_2)
+            .build()
 
     @Provides
     fun provideChatDao(db: ChatDatabase): ChatDao = db.chatDao()
@@ -87,6 +105,10 @@ object AppModule {
         logger: AppLogger,
         actionExecutor: ActionExecutor,
         reviewPromptManager: ReviewPromptManager,
+        audioFocus: AudioFocusController,
+        audioCue: AudioCueController,
+        connectivityObserver: ConnectivityObserver,
+        memoryRepository: MemoryRepository,
         @ApplicationContext context: Context
     ): ConversationOrchestrator = ConversationOrchestrator(
         scope = scope,
@@ -102,7 +124,11 @@ object AppModule {
         fallbackTts = registry.fallbackTts,
         actionExecutor = actionExecutor,
         onTurnCompleted = { reviewPromptManager.recordSuccessfulTurn() },
-        onError = { reviewPromptManager.recordSessionError() }
+        onError = { reviewPromptManager.recordSessionError() },
+        audioFocus = audioFocus,
+        audioCue = audioCue,
+        isOnlineProvider = { connectivityObserver.isOnline.value },
+        memoryRepository = memoryRepository
     )
 
     private fun loadSystemPrompt(context: Context): String = try {
