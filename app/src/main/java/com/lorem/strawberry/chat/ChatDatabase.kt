@@ -9,15 +9,25 @@ import androidx.room.Insert
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
-@Entity(tableName = "chats")
+@Entity(
+    tableName = "chats",
+    indices = [Index("ownerId")]
+)
 data class ChatEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val title: String,
     val createdAt: Long,
-    val updatedAt: Long
-)
+    val updatedAt: Long,
+    val ownerId: String = OWNER_GUEST
+) {
+    companion object {
+        const val OWNER_GUEST = "guest"
+    }
+}
 
 @Entity(
     tableName = "messages",
@@ -42,8 +52,8 @@ data class ChatMessageEntity(
 
 @Dao
 interface ChatDao {
-    @Query("SELECT * FROM chats ORDER BY updatedAt DESC")
-    fun chats(): Flow<List<ChatEntity>>
+    @Query("SELECT * FROM chats WHERE ownerId = :ownerId ORDER BY updatedAt DESC")
+    fun chatsForOwner(ownerId: String): Flow<List<ChatEntity>>
 
     @Insert
     suspend fun insertChat(chat: ChatEntity): Long
@@ -51,10 +61,15 @@ interface ChatDao {
     @Query("UPDATE chats SET updatedAt = :updatedAt WHERE id = :chatId")
     suspend fun touchChat(chatId: Long, updatedAt: Long)
 
+    @Query("UPDATE chats SET ownerId = :newOwnerId WHERE ownerId = :fromOwnerId")
+    suspend fun reassignOwner(fromOwnerId: String, newOwnerId: String)
+
     @Query("DELETE FROM chats WHERE id = :chatId")
     suspend fun deleteChat(chatId: Long)
 
-    // Both queries cap at the 100 most recent messages (no summarization of older ones yet)
+    @Query("DELETE FROM chats WHERE ownerId = :ownerId")
+    suspend fun deleteChatsForOwner(ownerId: String)
+
     @Query(
         "SELECT * FROM (SELECT * FROM messages WHERE chatId = :chatId ORDER BY id DESC LIMIT 100) " +
             "ORDER BY id ASC"
@@ -80,9 +95,18 @@ interface ChatDao {
 
 @Database(
     entities = [ChatEntity::class, ChatMessageEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun chatDao(): ChatDao
+
+    companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE chats ADD COLUMN ownerId TEXT NOT NULL DEFAULT 'guest'")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_chats_ownerId ON chats(ownerId)")
+            }
+        }
+    }
 }
