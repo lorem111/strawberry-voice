@@ -10,13 +10,14 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Exposes whether the device currently has an internet-capable network. Used to show
- * the offline banner; requests will still be attempted (and fail with their own errors).
+ * Exposes whether the device currently has a validated internet connection
+ * (excludes unauthenticated captive portals and offline Wi-Fi).
  */
 @Singleton
 class ConnectivityObserver @Inject constructor(
@@ -30,7 +31,11 @@ class ConnectivityObserver @Inject constructor(
     val isOnline: StateFlow<Boolean> = callbackFlow {
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                trySend(true)
+                trySend(currentlyOnline())
+            }
+
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                trySend(isValidated(capabilities))
             }
 
             override fun onLost(network: Network) {
@@ -44,11 +49,18 @@ class ConnectivityObserver @Inject constructor(
         connectivityManager.registerDefaultNetworkCallback(callback)
         trySend(currentlyOnline())
         awaitClose { connectivityManager.unregisterNetworkCallback(callback) }
-    }.stateIn(appScope, SharingStarted.WhileSubscribed(5_000), currentlyOnline())
+    }
+        .distinctUntilChanged()
+        .stateIn(appScope, SharingStarted.WhileSubscribed(5_000), currentlyOnline())
+
+    private fun isValidated(capabilities: NetworkCapabilities): Boolean {
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
 
     private fun currentlyOnline(): Boolean {
         val network = connectivityManager.activeNetwork ?: return false
         val capabilities = connectivityManager.getNetworkCapabilities(network) ?: return false
-        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        return isValidated(capabilities)
     }
 }
