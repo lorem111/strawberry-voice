@@ -1,6 +1,8 @@
 package com.lorem.strawberry
 
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
@@ -21,7 +23,9 @@ import com.lorem.strawberry.billing.PaywallScreen
 import com.lorem.strawberry.conversation.AssistantScreen
 import com.lorem.strawberry.conversation.ConversationOrchestrator
 import com.lorem.strawberry.conversation.ConversationState
+import com.lorem.strawberry.core.ChatStore
 import com.lorem.strawberry.di.EngineRegistry
+import com.lorem.strawberry.memory.MemoryRepository
 import com.lorem.strawberry.review.ReviewPromptManager
 import com.lorem.strawberry.settings.AppSettings
 import com.lorem.strawberry.settings.DebugLogScreen
@@ -64,11 +68,28 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var reviewPromptManager: ReviewPromptManager
 
+    @Inject
+    lateinit var chatStore: ChatStore
+
+    @Inject
+    lateinit var memoryRepository: MemoryRepository
+
+    private data class SharedPayload(
+        val id: Long,
+        val text: String? = null,
+        val imageUri: Uri? = null
+    )
+
     private val listenRequestCounter = MutableStateFlow(0)
+    private val sharedPayloadFlow = MutableStateFlow<SharedPayload?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+
+        if (savedInstanceState == null) {
+            extractSharePayload(intent)?.let { sharedPayloadFlow.value = it }
+        }
 
         // Only honor auto-start on fresh launch (not activity recreation after rotation)
         val autoStartListening = savedInstanceState == null && shouldAutoListen(intent)
@@ -76,6 +97,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             StrawberryTheme {
                 val listenTrigger by listenRequestCounter.collectAsState()
+                val sharedPayload by sharedPayloadFlow.collectAsState()
                 val shouldReview by reviewPromptManager.shouldPromptReview.collectAsState()
                 val convState by orchestrator.state.collectAsState()
 
@@ -96,8 +118,13 @@ class MainActivity : ComponentActivity() {
                     billingManager = billingManager,
                     engineRegistry = engineRegistry,
                     orchestrator = orchestrator,
+                    chatStore = chatStore,
+                    memoryRepository = memoryRepository,
                     autoStartListening = autoStartListening,
-                    listenTrigger = listenTrigger
+                    listenTrigger = listenTrigger,
+                    sharedText = sharedPayload?.text,
+                    sharedImageUri = sharedPayload?.imageUri,
+                    onSharedContentConsumed = { sharedPayloadFlow.value = null }
                 )
             }
         }
@@ -106,9 +133,23 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        extractSharePayload(intent)?.let { sharedPayloadFlow.value = it }
         if (shouldAutoListen(intent)) {
             listenRequestCounter.value += 1
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractSharePayload(intent: Intent?): SharedPayload? {
+        if (intent?.action != Intent.ACTION_SEND) return null
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.takeIf { it.isNotEmpty() }
+        val imageUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+        }
+        if (text == null && imageUri == null) return null
+        return SharedPayload(id = System.nanoTime(), text = text, imageUri = imageUri)
     }
 
     private fun shouldAutoListen(intent: Intent?): Boolean {
@@ -126,11 +167,17 @@ fun MainNavigation(
     billingManager: BillingManager,
     engineRegistry: EngineRegistry,
     orchestrator: ConversationOrchestrator,
+    chatStore: ChatStore,
+    memoryRepository: MemoryRepository,
     autoStartListening: Boolean = false,
-    listenTrigger: Int = 0
+    listenTrigger: Int = 0,
+    sharedText: String? = null,
+    sharedImageUri: Uri? = null,
+    onSharedContentConsumed: () -> Unit = {}
 ) {
     val navController = rememberNavController()
     val settings by settingsDataStore.settings.collectAsState(initial = AppSettings())
+    val memories by memoryRepository.memories.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val guestMutex = remember { Mutex() }
@@ -155,9 +202,11 @@ fun MainNavigation(
         billingManager.initialize()
     }
 
-    // If invoked via Widget / Quick Settings Tile / ASSIST while on Settings or Paywall, return to Assistant
-    LaunchedEffect(listenTrigger) {
-        if (listenTrigger > 0 && navController.currentDestination?.route != "assistant") {
+    // If invoked via Widget / Quick Settings Tile / ASSIST / Share Sheet while on another screen, return to Assistant
+    LaunchedEffect(listenTrigger, sharedText, sharedImageUri) {
+        if ((listenTrigger > 0 || sharedText != null || sharedImageUri != null) &&
+            navController.currentDestination?.route != "assistant"
+        ) {
             navController.popBackStack("assistant", inclusive = false)
         }
     }
@@ -238,7 +287,10 @@ fun MainNavigation(
                     }
                 },
                 autoStartListening = autoStartListening,
-                listenTrigger = listenTrigger
+                listenTrigger = listenTrigger,
+                sharedText = sharedText,
+                sharedImageUri = sharedImageUri,
+                onSharedContentConsumed = onSharedContentConsumed
             )
         }
         composable("signin") {
@@ -249,6 +301,7 @@ fun MainNavigation(
                     guestConnecting = false
                     guestError = null
                     scope.launch {
+                        chatStore.adoptGuestChatsToCurrentOwner()
                         if (LlmModelId.isFreeModel(settings.llmModel)) {
                             settingsDataStore.updateLlmModel(LlmModelId.SIGNED_IN_DEFAULT)
                         }
@@ -314,9 +367,40 @@ fun MainNavigation(
                 onUpdateCarMode = { scope.launch { settingsDataStore.updateCarMode(it) } },
                 onUpdateGeminiSearch = { scope.launch { settingsDataStore.updateGeminiSearch(it) } },
                 onUpdateBargeIn = { scope.launch { settingsDataStore.updateBargeIn(it) } },
+                memories = memories,
+                onAddMemory = { fact -> scope.launch { memoryRepository.addMemory(fact) } },
+                onRemoveMemory = { fact -> scope.launch { memoryRepository.removeMemory(fact) } },
+                onClearMemories = { scope.launch { memoryRepository.clearAll() } },
                 onNavigateToDebugLog = {
                     engineRegistry.stopPreview()
                     navController.navigate("debuglog")
+                },
+                onDeleteAccount = {
+                    engineRegistry.stopPreview()
+                    val token = secureStorage.sessionToken
+                    if (token.isNullOrBlank()) {
+                        Result.failure(Exception("Please sign in again to delete your account."))
+                    } else {
+                        val res = authService.deleteAccount(token)
+                        if (res.isSuccess) {
+                            chatStore.deleteAllChatsForCurrentOwner()
+                            memoryRepository.clearAll()
+                            orchestrator.newChat()
+                            GoogleSignInManager(context).signOut()
+                            secureStorage.clearAll(keepInstallId = true)
+                            UsageLogger.setUserEmail(null)
+                            UsageLogger.setSessionToken(null)
+                            settingsDataStore.updateLlmModel(LlmModelId.GUEST_FREE)
+                            settingsDataStore.updateGeminiSearch(false)
+                            scope.launch { ensureGuestCredentials() }
+                            navController.navigate("assistant") {
+                                popUpTo("assistant") { inclusive = true }
+                            }
+                            Result.success(Unit)
+                        } else {
+                            Result.failure(res.exceptionOrNull() ?: Exception("Could not delete account"))
+                        }
+                    }
                 },
                 onSignOut = {
                     engineRegistry.stopPreview()
