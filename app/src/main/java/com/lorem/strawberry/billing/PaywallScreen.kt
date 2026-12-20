@@ -10,7 +10,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material3.*
@@ -21,6 +20,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.lorem.strawberry.settings.OledPillTopBar
 
 private val PRO_BENEFITS = listOf(
     "Higher monthly HD streaming voice allowance",
@@ -48,14 +48,11 @@ fun PaywallScreen(
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                title = { Text("Strawberry Pro") },
-                navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                }
+            OledPillTopBar(
+                title = "Strawberry Pro",
+                onNavigateBack = onNavigateBack
             )
         }
     ) { padding ->
@@ -71,7 +68,7 @@ fun PaywallScreen(
                 imageVector = Icons.Default.AutoAwesome,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(48.dp)
+                modifier = Modifier.size(44.dp)
             )
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -99,11 +96,10 @@ fun PaywallScreen(
             Spacer(modifier = Modifier.height(24.dp))
 
             // Benefits card
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                ),
-                shape = RoundedCornerShape(16.dp),
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                shape = RoundedCornerShape(20.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
@@ -123,7 +119,8 @@ fun PaywallScreen(
                             )
                             Text(
                                 text = benefit,
-                                style = MaterialTheme.typography.bodyMedium
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
                             )
                         }
                     }
@@ -142,11 +139,12 @@ fun PaywallScreen(
                         } catch (_: Exception) {
                         }
                     },
+                    shape = RoundedCornerShape(999.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(54.dp)
                 ) {
-                    Text("Manage Subscription in Google Play")
+                    Text("Manage Subscription in Google Play", fontWeight = FontWeight.SemiBold)
                 }
             } else {
                 val hasYearly = !state.yearlyOffer.offerToken.isNullOrBlank()
@@ -209,13 +207,15 @@ fun PaywallScreen(
                                 billingManager.launchPurchase(activity, selectedPlan)
                             }
                         },
+                        shape = RoundedCornerShape(999.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(54.dp)
                     ) {
                         Text(
-                            if (isSignedIn) "Subscribe with Google Play"
-                            else "Sign in with Google to Subscribe"
+                            text = if (isSignedIn) "Subscribe with Google Play"
+                            else "Sign in with Google to Subscribe",
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
@@ -223,10 +223,9 @@ fun PaywallScreen(
 
             state.statusMessage?.let { msg ->
                 Spacer(modifier = Modifier.height(16.dp))
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer
-                    ),
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
@@ -241,10 +240,9 @@ fun PaywallScreen(
 
             state.error?.let { err ->
                 Spacer(modifier = Modifier.height(16.dp))
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer
-                    ),
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
@@ -292,15 +290,15 @@ private fun PlanOptionCard(
         MaterialTheme.colorScheme.outlineVariant
     }
     val containerColor = if (selected) {
-        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
     } else {
-        MaterialTheme.colorScheme.surface
+        MaterialTheme.colorScheme.surfaceContainer
     }
 
-    Card(
-        shape = RoundedCornerShape(16.dp),
+    Surface(
+        shape = RoundedCornerShape(20.dp),
         border = BorderStroke(if (selected) 2.dp else 1.dp, borderColor),
-        colors = CardDefaults.cardColors(containerColor = containerColor),
+        color = containerColor,
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
@@ -326,14 +324,14 @@ private fun PlanOptionCard(
                     if (badge != null) {
                         Surface(
                             color = MaterialTheme.colorScheme.primary,
-                            shape = RoundedCornerShape(6.dp)
+                            shape = RoundedCornerShape(999.dp)
                         ) {
                             Text(
                                 text = badge,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onPrimary,
                                 fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                             )
                         }
                     }
