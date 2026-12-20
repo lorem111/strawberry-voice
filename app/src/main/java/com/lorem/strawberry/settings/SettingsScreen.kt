@@ -8,18 +8,22 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Assistant
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Policy
@@ -27,6 +31,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -37,7 +42,7 @@ import com.lorem.strawberry.tts.availableCartesiaVoices
 import kotlinx.coroutines.launch
 import java.util.Locale
 
-private const val PRIVACY_POLICY_URL = "https://lorem111.github.io/strawberry-voice/privacy.html"
+private const val PRIVACY_POLICY_URL = "https://strawberry.li/privacy"
 
 val availableTtsEngines = listOf(
     TtsEngineId.CARTESIA to "HD Voice (Streaming)",
@@ -62,6 +67,10 @@ fun SettingsScreen(
     isPro: Boolean = false,
     showUpgradeBanner: Boolean = false,
     monthlyPriceLabel: String = "",
+    memories: List<String> = emptyList(),
+    onAddMemory: (String) -> Unit = {},
+    onRemoveMemory: (String) -> Unit = {},
+    onClearMemories: () -> Unit = {},
     onNavigateBack: () -> Unit,
     onNavigateToSignIn: () -> Unit,
     onNavigateToPaywall: () -> Unit,
@@ -75,6 +84,7 @@ fun SettingsScreen(
     onUpdateGeminiSearch: (Boolean) -> Unit,
     onUpdateBargeIn: (Boolean) -> Unit,
     onNavigateToDebugLog: () -> Unit,
+    onDeleteAccount: suspend () -> Result<Unit> = { Result.failure(Exception("Unavailable")) },
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
@@ -84,6 +94,9 @@ fun SettingsScreen(
     var showTtsEngineDialog by remember { mutableStateOf(false) }
     var showSignOutDialog by remember { mutableStateOf(false) }
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
+    var deletingAccount by remember { mutableStateOf(false) }
+    var showAddMemoryDialog by remember { mutableStateOf(false) }
+    var newMemoryText by remember { mutableStateOf("") }
 
     // Stop any playing voice preview when leaving Settings
     DisposableEffect(Unit) {
@@ -139,16 +152,15 @@ fun SettingsScreen(
         onUpdateCarMode(true)
     }
 
+    val transparentItemColors = ListItemDefaults.colors(containerColor = Color.Transparent)
+
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            TopAppBar(
-                title = { Text("Settings") },
-                navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                }
+            OledPillTopBar(
+                title = "Settings",
+                onNavigateBack = onNavigateBack
             )
         }
     ) { padding ->
@@ -157,18 +169,17 @@ fun SettingsScreen(
                 .fillMaxSize()
                 .padding(padding)
                 .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             // Strawberry Pro Banner Card (auto-shown once Play Store products are live, or when already Pro)
             if (showUpgradeBanner || isPro) {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-                    ),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp)
-                        .clickable { onNavigateToPaywall() }
+                Surface(
+                    onClick = onNavigateToPaywall,
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
                         modifier = Modifier
@@ -181,7 +192,7 @@ fun SettingsScreen(
                             imageVector = Icons.Default.AutoAwesome,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.size(26.dp)
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -208,267 +219,397 @@ fun SettingsScreen(
 
             // Account Section
             SectionHeader("Account")
-
-            if (isSignedIn) {
-                ListItem(
-                    headlineContent = { Text(secureStorage.userName ?: "User") },
-                    supportingContent = { Text(secureStorage.userEmail ?: "") }
-                )
-
-                ListItem(
-                    headlineContent = { Text("Sign Out") },
-                    supportingContent = { Text("Return to Free Guest Mode") },
-                    leadingContent = {
-                        Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null)
-                    },
-                    modifier = Modifier.clickable { showSignOutDialog = true }
-                )
-
-                ListItem(
-                    headlineContent = {
-                        Text(
-                            "Delete Account",
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    },
-                    supportingContent = { Text("Request deletion of your account and associated data") },
-                    leadingContent = {
-                        Icon(
-                            Icons.Default.DeleteForever,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error
-                        )
-                    },
-                    modifier = Modifier.clickable { showDeleteAccountDialog = true }
-                )
-            } else {
-                ListItem(
-                    headlineContent = { Text("Guest Mode (Free)") },
-                    supportingContent = {
-                        Text("Using free-tier AI and device voice. Sign in to unlock HD streaming voices & smarter AI.")
-                    }
-                )
-
-                ListItem(
-                    headlineContent = {
-                        Text(
-                            "Sign in with Google",
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    },
-                    supportingContent = { Text("Unlock HD streaming voices & smarter AI") },
-                    leadingContent = {
-                        Icon(
-                            Icons.AutoMirrored.Filled.Login,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    },
-                    modifier = Modifier.clickable { onNavigateToSignIn() }
-                )
+            SettingsGroupCard {
+                if (isSignedIn) {
+                    ListItem(
+                        colors = transparentItemColors,
+                        headlineContent = { Text(secureStorage.userName ?: "User") },
+                        supportingContent = { Text(secureStorage.userEmail ?: "") }
+                    )
+                    GroupDivider()
+                    ListItem(
+                        colors = transparentItemColors,
+                        headlineContent = { Text("Sign Out") },
+                        supportingContent = { Text("Return to Free Guest Mode") },
+                        leadingContent = {
+                            Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null)
+                        },
+                        modifier = Modifier.clickable { showSignOutDialog = true }
+                    )
+                    GroupDivider()
+                    ListItem(
+                        colors = transparentItemColors,
+                        headlineContent = {
+                            Text(
+                                "Delete Account",
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        },
+                        supportingContent = { Text("Permanently remove your account and local data") },
+                        leadingContent = {
+                            Icon(
+                                Icons.Default.DeleteForever,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        },
+                        modifier = Modifier.clickable { showDeleteAccountDialog = true }
+                    )
+                } else {
+                    ListItem(
+                        colors = transparentItemColors,
+                        headlineContent = { Text("Guest Mode (Free)") },
+                        supportingContent = {
+                            Text("Using free-tier AI and device voice. Sign in to unlock HD streaming voices & smarter AI.")
+                        }
+                    )
+                    GroupDivider()
+                    ListItem(
+                        colors = transparentItemColors,
+                        headlineContent = {
+                            Text(
+                                "Sign in with Google",
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        },
+                        supportingContent = { Text("Unlock HD streaming voices & smarter AI") },
+                        leadingContent = {
+                            Icon(
+                                Icons.AutoMirrored.Filled.Login,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        },
+                        modifier = Modifier.clickable { onNavigateToSignIn() }
+                    )
+                }
             }
-
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
             // Voice Section
             SectionHeader("Voice")
-
-            val currentTtsEngineName = availableTtsEngines.find { it.first == effectiveTtsEngine }?.second
-                ?: effectiveTtsEngine
-
-            ListItem(
-                headlineContent = { Text("Voice Quality") },
-                supportingContent = {
-                    Text(
-                        if (!isSignedIn) "$currentTtsEngineName (Sign in for HD voices)"
-                        else currentTtsEngineName
-                    )
-                },
-                modifier = Modifier.clickable { showTtsEngineDialog = true }
-            )
-
-            // Show Cartesia voice selection when signed in and Cartesia is selected
-            if (isSignedIn && settings.ttsEngine == TtsEngineId.CARTESIA) {
-                val currentCartesiaVoiceName = availableCartesiaVoices.find { it.first == settings.cartesiaVoice }?.second
-                    ?: settings.cartesiaVoice
+            SettingsGroupCard {
+                val currentTtsEngineName = availableTtsEngines.find { it.first == effectiveTtsEngine }?.second
+                    ?: effectiveTtsEngine
 
                 ListItem(
-                    headlineContent = { Text("Voice") },
-                    supportingContent = { Text(currentCartesiaVoiceName) },
-                    trailingContent = {
-                        IconButton(onClick = { onPreviewVoice(settings.cartesiaVoice) }) {
-                            Icon(
-                                Icons.Default.PlayArrow,
-                                contentDescription = "Preview voice",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        }
+                    colors = transparentItemColors,
+                    headlineContent = { Text("Voice Quality") },
+                    supportingContent = {
+                        Text(
+                            if (!isSignedIn) "$currentTtsEngineName (Sign in for HD voices)"
+                            else currentTtsEngineName
+                        )
                     },
-                    modifier = Modifier.clickable { showCartesiaVoiceDialog = true }
+                    modifier = Modifier.clickable { showTtsEngineDialog = true }
                 )
-            } else {
-                ListItem(
-                    headlineContent = { Text("Test Device Voice") },
-                    supportingContent = { Text("Play a quick sample at your current speed") },
-                    trailingContent = {
-                        IconButton(onClick = { onPreviewVoice(null) }) {
-                            Icon(
-                                Icons.Default.PlayArrow,
-                                contentDescription = "Test device voice",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    },
-                    modifier = Modifier.clickable { onPreviewVoice(null) }
-                )
-            }
 
-            // Voice speed slider (0.75x .. 1.50x) — smooth local drag, persists on release
-            var sliderRate by remember(settings.speechRate) { mutableFloatStateOf(settings.speechRate) }
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Voice Speed",
-                        style = MaterialTheme.typography.bodyLarge
+                GroupDivider()
+
+                if (isSignedIn && settings.ttsEngine == TtsEngineId.CARTESIA) {
+                    val currentCartesiaVoiceName = availableCartesiaVoices.find { it.first == settings.cartesiaVoice }?.second
+                        ?: settings.cartesiaVoice
+
+                    ListItem(
+                        colors = transparentItemColors,
+                        headlineContent = { Text("Voice") },
+                        supportingContent = { Text(currentCartesiaVoiceName) },
+                        trailingContent = {
+                            IconButton(onClick = { onPreviewVoice(settings.cartesiaVoice) }) {
+                                Icon(
+                                    Icons.Default.PlayArrow,
+                                    contentDescription = "Preview voice",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        },
+                        modifier = Modifier.clickable { showCartesiaVoiceDialog = true }
                     )
-                    Text(
-                        text = String.format(Locale.US, "%.2fx", sliderRate),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary
+                } else {
+                    ListItem(
+                        colors = transparentItemColors,
+                        headlineContent = { Text("Test Device Voice") },
+                        supportingContent = { Text("Play a quick sample at your current speed") },
+                        trailingContent = {
+                            IconButton(onClick = { onPreviewVoice(null) }) {
+                                Icon(
+                                    Icons.Default.PlayArrow,
+                                    contentDescription = "Test device voice",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        },
+                        modifier = Modifier.clickable { onPreviewVoice(null) }
                     )
                 }
-                Slider(
-                    value = sliderRate,
-                    onValueChange = { raw ->
-                        sliderRate = (kotlin.math.round(raw * 20f) / 20f).coerceIn(0.75f, 1.5f)
-                    },
-                    onValueChangeFinished = {
-                        onUpdateSpeechRate(sliderRate)
-                    },
-                    valueRange = 0.75f..1.5f,
-                    steps = 14
-                )
-            }
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+                GroupDivider()
+
+                // Voice speed slider (0.75x .. 1.50x)
+                var sliderRate by remember(settings.speechRate) { mutableFloatStateOf(settings.speechRate) }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Voice Speed",
+                            style = MaterialTheme.typography.bodyLarge
+                        )
+                        Text(
+                            text = String.format(Locale.US, "%.2fx", sliderRate),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Slider(
+                        value = sliderRate,
+                        onValueChange = { raw ->
+                            sliderRate = (kotlin.math.round(raw * 20f) / 20f).coerceIn(0.75f, 1.5f)
+                        },
+                        onValueChangeFinished = {
+                            onUpdateSpeechRate(sliderRate)
+                        },
+                        valueRange = 0.75f..1.5f,
+                        steps = 14
+                    )
+                }
+            }
 
             // Voice & Hands-Free Section
             SectionHeader("Voice & Hands-Free")
-
-            ListItem(
-                headlineContent = { Text("Continuous Listening") },
-                supportingContent = { Text("Keep listening after silence (for long sessions)") },
-                trailingContent = {
-                    Switch(
-                        checked = settings.continuousListening,
-                        onCheckedChange = { onUpdateContinuousListening(it) }
-                    )
-                }
-            )
-
-            ListItem(
-                headlineContent = { Text("Voice Interruption") },
-                supportingContent = { Text("Talk over the assistant to interrupt it (experimental)") },
-                trailingContent = {
-                    Switch(
-                        checked = settings.bargeIn,
-                        onCheckedChange = { onUpdateBargeIn(it) }
-                    )
-                }
-            )
-
-            // Car Mode - enabled by default for all users
-            ListItem(
-                headlineContent = { Text("Car Mode") },
-                supportingContent = { Text("Route audio through Bluetooth hands-free (HFP)") },
-                trailingContent = {
-                    Switch(
-                        checked = settings.carMode,
-                        onCheckedChange = { toggleCarMode(it) }
-                    )
-                }
-            )
-
-            // Live Web Search - only shown when enabled via per-user feature flag
-            val hasGeminiSearch = isSignedIn && secureStorage.hasFeatureFlag(SecureStorage.FLAG_GEMINI_SEARCH)
-            if (hasGeminiSearch) {
+            SettingsGroupCard {
                 ListItem(
-                    headlineContent = { Text("Live Web Search") },
-                    supportingContent = { Text("Search the web for up-to-date answers") },
+                    colors = transparentItemColors,
+                    headlineContent = { Text("Continuous Listening") },
+                    supportingContent = { Text("Keep listening after silence (for long sessions)") },
                     trailingContent = {
                         Switch(
-                            checked = settings.geminiSearch,
-                            onCheckedChange = { onUpdateGeminiSearch(it) }
+                            checked = settings.continuousListening,
+                            onCheckedChange = { onUpdateContinuousListening(it) }
                         )
                     }
                 )
+                GroupDivider()
+                ListItem(
+                    colors = transparentItemColors,
+                    headlineContent = { Text("Voice Interruption") },
+                    supportingContent = { Text("Talk over the assistant to interrupt it (experimental)") },
+                    trailingContent = {
+                        Switch(
+                            checked = settings.bargeIn,
+                            onCheckedChange = { onUpdateBargeIn(it) }
+                        )
+                    }
+                )
+                GroupDivider()
+                ListItem(
+                    colors = transparentItemColors,
+                    headlineContent = { Text("Car Mode") },
+                    supportingContent = { Text("Automatically route audio through Bluetooth hands-free when connected") },
+                    trailingContent = {
+                        Switch(
+                            checked = settings.carMode,
+                            onCheckedChange = { toggleCarMode(it) }
+                        )
+                    }
+                )
+
+                val hasGeminiSearch = isSignedIn && secureStorage.hasFeatureFlag(SecureStorage.FLAG_GEMINI_SEARCH)
+                if (hasGeminiSearch) {
+                    GroupDivider()
+                    ListItem(
+                        colors = transparentItemColors,
+                        headlineContent = { Text("Live Web Search") },
+                        supportingContent = { Text("Search the web for up-to-date answers") },
+                        trailingContent = {
+                            Switch(
+                                checked = settings.geminiSearch,
+                                onCheckedChange = { onUpdateGeminiSearch(it) }
+                            )
+                        }
+                    )
+                }
             }
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+            // Personal Memory Section
+            SectionHeader("Memory")
+            SettingsGroupCard {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = if (memories.isEmpty()) {
+                            "Say \"Remember that...\" in chat or add preferences here. Saved locally on this device."
+                        } else {
+                            "Strawberry uses these saved facts to personalize answers. Stored locally on this device."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    memories.forEach { fact ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = fact,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { onRemoveMemory(fact) },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = "Forget",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = { showAddMemoryDialog = true },
+                            shape = RoundedCornerShape(999.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Add memory")
+                        }
+                        if (memories.isNotEmpty()) {
+                            TextButton(onClick = onClearMemories) {
+                                Text("Clear all", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                }
+            }
 
             // System & About Section
             SectionHeader("Assistant & About")
-
-            ListItem(
-                headlineContent = { Text("Set as Default Assistant") },
-                supportingContent = { Text("Launch Strawberry from your power button or home gesture") },
-                leadingContent = {
-                    Icon(Icons.Default.Assistant, contentDescription = null)
-                },
-                modifier = Modifier.clickable {
-                    try {
-                        context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
-                    } catch (_: Exception) {
-                        context.startActivity(Intent(Settings.ACTION_SETTINGS))
+            SettingsGroupCard {
+                ListItem(
+                    colors = transparentItemColors,
+                    headlineContent = { Text("Set as Default Assistant") },
+                    supportingContent = { Text("Launch Strawberry from your power button or home gesture") },
+                    leadingContent = {
+                        Icon(Icons.Default.Assistant, contentDescription = null)
+                    },
+                    modifier = Modifier.clickable {
+                        try {
+                            context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                        } catch (_: Exception) {
+                            context.startActivity(Intent(Settings.ACTION_SETTINGS))
+                        }
                     }
-                }
-            )
-
-            ListItem(
-                headlineContent = { Text("Privacy Policy") },
-                supportingContent = { Text("View how Strawberry handles your data") },
-                leadingContent = {
-                    Icon(Icons.Default.Policy, contentDescription = null)
-                },
-                modifier = Modifier.clickable {
-                    try {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(PRIVACY_POLICY_URL)))
-                    } catch (_: Exception) {
+                )
+                GroupDivider()
+                ListItem(
+                    colors = transparentItemColors,
+                    headlineContent = { Text("Privacy Policy") },
+                    supportingContent = { Text("View how Strawberry handles your data") },
+                    leadingContent = {
+                        Icon(Icons.Default.Policy, contentDescription = null)
+                    },
+                    modifier = Modifier.clickable {
+                        try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(PRIVACY_POLICY_URL)))
+                        } catch (_: Exception) {
+                        }
                     }
-                }
-            )
-
-            ListItem(
-                headlineContent = { Text("Version") },
-                supportingContent = { Text("Strawberry ${BuildConfig.VERSION_NAME}") }
-            )
+                )
+                GroupDivider()
+                ListItem(
+                    colors = transparentItemColors,
+                    headlineContent = { Text("Version") },
+                    supportingContent = { Text("Strawberry ${BuildConfig.VERSION_NAME}") }
+                )
+            }
 
             // Developer section - only for admin accounts
             if (isAdminUser(secureStorage.userEmail)) {
-                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
-
                 SectionHeader("Developer")
-
-                ListItem(
-                    headlineContent = { Text("Debug Log") },
-                    supportingContent = { Text("In-app log of recent activity and errors") },
-                    leadingContent = {
-                        Icon(Icons.Default.BugReport, contentDescription = null)
-                    },
-                    modifier = Modifier.clickable { onNavigateToDebugLog() }
-                )
+                SettingsGroupCard {
+                    ListItem(
+                        colors = transparentItemColors,
+                        headlineContent = { Text("Debug Log") },
+                        supportingContent = { Text("In-app log of recent activity and errors") },
+                        leadingContent = {
+                            Icon(Icons.Default.BugReport, contentDescription = null)
+                        },
+                        modifier = Modifier.clickable { onNavigateToDebugLog() }
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(24.dp))
         }
+    }
+
+    // Add Memory Dialog
+    if (showAddMemoryDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showAddMemoryDialog = false
+                newMemoryText = ""
+            },
+            title = { Text("Add memory") },
+            text = {
+                OutlinedTextField(
+                    value = newMemoryText,
+                    onValueChange = { if (it.length <= 160) newMemoryText = it },
+                    placeholder = { Text("e.g., I prefer metric units") },
+                    singleLine = false,
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = newMemoryText.trim().length >= 3,
+                    onClick = {
+                        onAddMemory(newMemoryText.trim())
+                        newMemoryText = ""
+                        showAddMemoryDialog = false
+                    }
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showAddMemoryDialog = false
+                    newMemoryText = ""
+                }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 
     // Voice Quality Selection Dialog
@@ -628,31 +769,54 @@ fun SettingsScreen(
         )
     }
 
-    // Delete Account Confirmation Dialog
+    // In-App Delete Account Confirmation Dialog (authenticated instant deletion)
     if (showDeleteAccountDialog) {
         AlertDialog(
-            onDismissRequest = { showDeleteAccountDialog = false },
+            onDismissRequest = { if (!deletingAccount) showDeleteAccountDialog = false },
             title = { Text("Delete Account") },
             text = {
-                Text("This opens our account deletion page to remove your account and associated data, and signs you out on this device.")
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "This permanently deletes your Strawberry account, revokes your credentials, and clears your chats and memories on this device. This cannot be undone."
+                    )
+                    if (deletingAccount) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("Deleting account…", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
+                    enabled = !deletingAccount,
                     onClick = {
-                        showDeleteAccountDialog = false
-                        try {
-                            val deleteUrl = "${BuildConfig.AUTH_SERVER_URL}/api/delete-account"
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(deleteUrl)))
-                        } catch (_: Exception) {
+                        deletingAccount = true
+                        scope.launch {
+                            val result = onDeleteAccount()
+                            deletingAccount = false
+                            if (result.isSuccess) {
+                                showDeleteAccountDialog = false
+                            } else {
+                                showDeleteAccountDialog = false
+                                snackbarHostState.showSnackbar(
+                                    result.exceptionOrNull()?.message ?: "Could not delete account right now"
+                                )
+                            }
                         }
-                        onSignOut()
                     }
                 ) {
-                    Text("Continue", color = MaterialTheme.colorScheme.error)
+                    Text("Delete Forever", color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDeleteAccountDialog = false }) {
+                TextButton(
+                    enabled = !deletingAccount,
+                    onClick = { showDeleteAccountDialog = false }
+                ) {
                     Text("Cancel")
                 }
             }
@@ -661,11 +825,80 @@ fun SettingsScreen(
 }
 
 @Composable
+fun OledPillTopBar(
+    title: String,
+    onNavigateBack: () -> Unit,
+    actions: @Composable RowScope.() -> Unit = {}
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+    ) {
+        Surface(
+            onClick = onNavigateBack,
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            modifier = Modifier
+                .size(42.dp)
+                .align(Alignment.CenterStart)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+
+        if (title.isNotEmpty()) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+
+        Row(
+            modifier = Modifier.align(Alignment.CenterEnd),
+            verticalAlignment = Alignment.CenterVertically,
+            content = actions
+        )
+    }
+}
+
+@Composable
+private fun SettingsGroupCard(content: @Composable ColumnScope.() -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(content = content)
+    }
+}
+
+@Composable
+private fun GroupDivider() {
+    HorizontalDivider(
+        color = MaterialTheme.colorScheme.outlineVariant,
+        modifier = Modifier.padding(horizontal = 16.dp)
+    )
+}
+
+@Composable
 fun SectionHeader(title: String) {
     Text(
-        text = title,
-        style = MaterialTheme.typography.titleSmall,
-        color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+        text = title.uppercase(Locale.US),
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 6.dp, top = 6.dp, bottom = 2.dp)
     )
 }
