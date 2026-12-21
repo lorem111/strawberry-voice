@@ -37,11 +37,15 @@ import com.lorem.strawberry.settings.SettingsScreen
 import com.lorem.strawberry.telemetry.UsageLogger
 import com.lorem.strawberry.ui.theme.StrawberryTheme
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 private const val TAG = "MainActivity"
@@ -75,6 +79,9 @@ class MainActivity : ComponentActivity() {
 
     @Inject
     lateinit var memoryRepository: MemoryRepository
+
+    @Inject
+    lateinit var appScope: CoroutineScope
 
     private data class SharedPayload(
         val id: Long,
@@ -125,6 +132,7 @@ class MainActivity : ComponentActivity() {
                     orchestrator = orchestrator,
                     chatStore = chatStore,
                     memoryRepository = memoryRepository,
+                    appScope = appScope,
                     autoStartListening = autoStartListening,
                     listenTrigger = listenTrigger,
                     sharedText = sharedPayload?.text,
@@ -148,11 +156,15 @@ class MainActivity : ComponentActivity() {
     private fun extractSharePayload(intent: Intent?): SharedPayload? {
         if (intent?.action != Intent.ACTION_SEND) return null
         val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.takeIf { it.isNotEmpty() }
-        val imageUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val extraStreamUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
         } else {
             intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
         }
+        val clipUri = if (extraStreamUri == null) {
+            intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+        } else null
+        val imageUri = extraStreamUri ?: clipUri
         if (text == null && imageUri == null) return null
         return SharedPayload(id = System.nanoTime(), text = text, imageUri = imageUri)
     }
@@ -174,6 +186,7 @@ fun MainNavigation(
     orchestrator: ConversationOrchestrator,
     chatStore: ChatStore,
     memoryRepository: MemoryRepository,
+    appScope: CoroutineScope,
     autoStartListening: Boolean = false,
     listenTrigger: Int = 0,
     sharedText: String? = null,
@@ -256,6 +269,11 @@ fun MainNavigation(
     LaunchedEffect(Unit) {
         UsageLogger.setUserEmail(secureStorage.userEmail)
         UsageLogger.setSessionToken(secureStorage.sessionToken)
+
+        // Idempotent DB v1->v2 upgrade adoption for already signed-in users
+        if (secureStorage.isSignedIn) {
+            chatStore.adoptGuestChatsToCurrentOwner()
+        }
 
         if (!secureStorage.hasAnyCredentials()) {
             ensureGuestCredentials()
@@ -386,35 +404,43 @@ fun MainNavigation(
                     if (token.isNullOrBlank()) {
                         Result.failure(Exception("Please sign in again to delete your account."))
                     } else {
-                        val res = authService.deleteAccount(token)
-                        if (res.isSuccess) {
-                            chatStore.deleteAllChatsForCurrentOwner()
-                            memoryRepository.clearAll()
-                            orchestrator.newChat()
-                            GoogleSignInManager(context).signOut()
-                            secureStorage.clearAll(keepInstallId = true)
-                            UsageLogger.setUserEmail(null)
-                            UsageLogger.setSessionToken(null)
-                            settingsDataStore.updateLlmModel(LlmModelId.GUEST_FREE)
-                            settingsDataStore.updateGeminiSearch(false)
-                            scope.launch { ensureGuestCredentials() }
-                            navController.navigate("assistant") {
-                                popUpTo("assistant") { inclusive = true }
+                        val appContext = context.applicationContext
+                        appScope.async {
+                            val res = authService.deleteAccount(token)
+                            if (res.isSuccess) {
+                                withContext(NonCancellable) {
+                                    chatStore.deleteAllChatsForCurrentOwner()
+                                    memoryRepository.clearAll()
+                                    orchestrator.newChat()
+                                    GoogleSignInManager(appContext).signOut()
+                                    secureStorage.clearAll(keepInstallId = true)
+                                    UsageLogger.setUserEmail(null)
+                                    UsageLogger.setSessionToken(null)
+                                    settingsDataStore.updateLlmModel(LlmModelId.GUEST_FREE)
+                                    settingsDataStore.updateGeminiSearch(false)
+                                }
+                                appScope.launch { ensureGuestCredentials() }
+                                runCatching {
+                                    navController.navigate("assistant") {
+                                        popUpTo("assistant") { inclusive = true }
+                                    }
+                                }
+                                Result.success(Unit)
+                            } else {
+                                Result.failure(res.exceptionOrNull() ?: Exception("Could not delete account"))
                             }
-                            Result.success(Unit)
-                        } else {
-                            Result.failure(res.exceptionOrNull() ?: Exception("Could not delete account"))
-                        }
+                        }.await()
                     }
                 },
                 onSignOut = {
                     engineRegistry.stopPreview()
                     orchestrator.newChat()
-                    GoogleSignInManager(context).signOut()
+                    GoogleSignInManager(context.applicationContext).signOut()
                     secureStorage.clearAll(keepInstallId = true)
                     UsageLogger.setUserEmail(null)
                     UsageLogger.setSessionToken(null)
-                    scope.launch {
+                    appScope.launch {
+                        memoryRepository.clearAll()
                         settingsDataStore.updateLlmModel(LlmModelId.GUEST_FREE)
                         settingsDataStore.updateGeminiSearch(false)
                         ensureGuestCredentials()
