@@ -520,7 +520,23 @@ class ConversationOrchestratorTest {
             "I prefer Celsius",
             MemoryStore.extractExplicitRemember("Please remember that I prefer Celsius.")
         )
+        assertEquals(
+            "I prefer Celsius",
+            MemoryStore.extractExplicitRemember("Remember that I prefer Celsius")
+        )
+        assertNull(MemoryStore.extractExplicitRemember("Remember when we went to Paris?"))
+        assertNull(MemoryStore.extractExplicitRemember("Remember to buy milk"))
+        assertNull(MemoryStore.extractExplicitRemember("Remember that I like tea?"))
         assertNull(MemoryStore.extractExplicitRemember("What is the weather today?"))
+    }
+
+    @Test
+    fun `memory stripForStreaming hides complete and in-progress memory tags`() {
+        assertEquals("Hello!", MemoryStore.stripForStreaming("Hello! [MEMORY:User likes jazz]"))
+        assertEquals("Hello!", MemoryStore.stripForStreaming("Hello! [MEMORY:User likes"))
+        assertEquals("Hello!", MemoryStore.stripForStreaming("Hello! [MEM"))
+        assertEquals("Hello!", MemoryStore.stripForStreaming("Hello! ["))
+        assertEquals("See [note] here", MemoryStore.stripForStreaming("See [note] here"))
     }
 
     @Test
@@ -570,5 +586,58 @@ class ConversationOrchestratorTest {
 
         assertTrue(orchestrator.followUpSuggestions.value.isNotEmpty())
         assertTrue(orchestrator.followUpSuggestions.value.size <= 3)
+    }
+
+    @Test
+    fun `fast synchronous tts completion does not time out or fail over`() = runTest {
+        val fastPrimary = object : TtsEngine {
+            private val stateFlow = MutableStateFlow<com.lorem.strawberry.core.TtsState>(
+                com.lorem.strawberry.core.TtsState.Idle
+            )
+            override val state = stateFlow
+            override val id = "cartesia"
+            override var voice: String? = null
+            override var useVoiceCommunication = false
+            override var speechRate = 1.0f
+            val spoken = mutableListOf<String>()
+
+            override fun speak(text: String) {
+                spoken += text
+                stateFlow.value = com.lorem.strawberry.core.TtsState.Speaking()
+                stateFlow.value = com.lorem.strawberry.core.TtsState.Idle
+            }
+
+            override fun stop() {
+                stateFlow.value = com.lorem.strawberry.core.TtsState.Idle
+            }
+
+            override fun destroy() {}
+        }
+        val backup = FakeTts(id = "local")
+        activeTts.value = fastPrimary
+        activeLlm.value = FakeLlm(Result.success(LlmReply("Quick reply.")))
+
+        val orchestrator = ConversationOrchestrator(
+            scope = backgroundScope,
+            speech = speech,
+            sco = sco,
+            chatStore = chatStore,
+            activeTts = activeTts,
+            activeLlm = activeLlm,
+            settings = settings,
+            foreground = foreground,
+            logger = NoopLogger(),
+            systemPrompt = { "test" },
+            fallbackTts = MutableStateFlow(backup)
+        )
+        runCurrent()
+
+        speech.emitResult("hello")
+        runCurrent()
+
+        assertEquals(listOf("Quick reply."), fastPrimary.spoken)
+        assertTrue(backup.spoken.isEmpty())
+        assertNull(orchestrator.lastError.value)
+        assertEquals(ConversationState.Idle, orchestrator.state.value)
     }
 }
