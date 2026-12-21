@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -97,6 +98,8 @@ fun SettingsScreen(
     var deletingAccount by remember { mutableStateOf(false) }
     var showAddMemoryDialog by remember { mutableStateOf(false) }
     var newMemoryText by remember { mutableStateOf("") }
+
+    BackHandler(enabled = deletingAccount) {}
 
     // Stop any playing voice preview when leaving Settings
     DisposableEffect(Unit) {
