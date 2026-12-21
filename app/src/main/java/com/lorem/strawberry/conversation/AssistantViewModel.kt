@@ -78,6 +78,7 @@ class AssistantViewModel @Inject constructor(
 
     private val _pendingImagePaths = MutableStateFlow<List<String>>(emptyList())
     val pendingImagePaths: StateFlow<List<String>> = _pendingImagePaths.asStateFlow()
+    private var inFlightImageImports = 0
 
     fun startListening() = orchestrator.startListening()
 
@@ -103,12 +104,19 @@ class AssistantViewModel @Inject constructor(
     }
 
     fun attachImage(uri: Uri) {
-        if (_pendingImagePaths.value.size >= 4) return
+        if (_pendingImagePaths.value.size + inFlightImageImports >= 4) return
+        inFlightImageImports++
         viewModelScope.launch {
-            imageStore.importImage(uri)?.let { path ->
-                if (_pendingImagePaths.value.size < 4) {
-                    _pendingImagePaths.value = _pendingImagePaths.value + path
+            try {
+                imageStore.importImage(uri)?.let { path ->
+                    if (_pendingImagePaths.value.size < 4) {
+                        _pendingImagePaths.value = _pendingImagePaths.value + path
+                    } else {
+                        runCatching { java.io.File(path).delete() }
+                    }
                 }
+            } finally {
+                inFlightImageImports = (inFlightImageImports - 1).coerceAtLeast(0)
             }
         }
     }

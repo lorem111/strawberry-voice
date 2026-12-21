@@ -584,6 +584,7 @@ fun AssistantScreen(
                 AnimatedVisibility(
                     visible = !uiState.isThinking &&
                         !uiState.isListening &&
+                        !uiState.isSpeaking &&
                         uiState.followUpSuggestions.isNotEmpty()
                 ) {
                     Row(
@@ -931,7 +932,7 @@ private fun ComposerPillBar(
 ) {
     val context = LocalContext.current
     var showAttachMenu by remember { mutableStateOf(false) }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
 
     val imagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(maxItems = 4)
@@ -942,8 +943,8 @@ private fun ComposerPillBar(
     val cameraLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.TakePicture()
     ) { success ->
-        val uri = pendingCameraUri
-        pendingCameraUri = null
+        val uri = pendingCameraUriString?.let { Uri.parse(it) }
+        pendingCameraUriString = null
         if (success && uri != null) {
             onAttachImage(uri)
         }
@@ -958,8 +959,10 @@ private fun ComposerPillBar(
                 "${context.packageName}.fileprovider",
                 photoFile
             )
-            pendingCameraUri = uri
+            pendingCameraUriString = uri.toString()
             cameraLauncher.launch(uri)
+        }.onFailure {
+            pendingCameraUriString = null
         }
     }
 
@@ -995,7 +998,7 @@ private fun ComposerPillBar(
                             Icon(
                                 Icons.Default.Close,
                                 contentDescription = "Remove image",
-                                tint = MaterialTheme.colorScheme.onPrimary,
+                                tint = Color.White,
                                 modifier = Modifier.size(14.dp)
                             )
                         }

@@ -22,7 +22,10 @@ import com.lorem.strawberry.memory.MemoryRepository
 import com.lorem.strawberry.memory.MemoryStore
 import com.lorem.strawberry.settings.AppSettings
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -33,7 +36,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
@@ -41,6 +43,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Owns the conversation loop (listen/type → think → speak → listen) and chat threads.
@@ -333,6 +336,8 @@ class ConversationOrchestrator(
     fun sendTextMessage(text: String, imagePaths: List<String> = emptyList()) {
         val trimmed = text.trim()
         if (trimmed.isEmpty() && imagePaths.isEmpty()) return
+        selectChatJob?.cancel()
+        selectChatJob = null
         cancelActiveTurn(resetToIdle = false)
         speech.stopListening()
         submitQuery(trimmed, imagePaths, speakResponse = false)
@@ -370,6 +375,8 @@ class ConversationOrchestrator(
     }
 
     fun deleteChat(chatId: Long) {
+        selectChatJob?.cancel()
+        selectChatJob = null
         scope.launch {
             if (_activeChatId.value == chatId) {
                 newChat()
@@ -526,7 +533,7 @@ class ConversationOrchestrator(
 
         if (autoRelisten && settings.value.bargeIn) {
             speech.resetState()
-            speech.startListeningSilent()
+            speech.startListeningForBargeIn()
         } else {
             speech.stopListening()
         }
@@ -570,18 +577,43 @@ class ConversationOrchestrator(
     }
 
     private suspend fun trySpeakOnce(engine: TtsEngine, sentence: String): Boolean {
-        engine.speak(sentence)
-        val started = withTimeoutOrNull(15_000L) {
-            engine.state.first { it is TtsState.Speaking || it is TtsState.Error }
+        val started = CompletableDeferred<TtsState>()
+        val finished = CompletableDeferred<TtsState>()
+        val armed = AtomicBoolean(false)
+        // Dispatchers.Unconfined + UNDISPATCHED observes synchronous Speaking -> Idle transitions
+        // immediately before StateFlow can conflate them across dispatchers.
+        val observer = scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            engine.state.collect { st ->
+                if (!armed.get()) return@collect
+                if (!started.isCompleted && (st is TtsState.Speaking || st is TtsState.Error)) {
+                    started.complete(st)
+                }
+                if (started.isCompleted && st !is TtsState.Speaking) {
+                    finished.complete(st)
+                }
+            }
         }
-        if (started == null || started is TtsState.Error) {
-            engine.stop()
-            return false
+        try {
+            armed.set(true)
+            engine.speak(sentence)
+            val immediate = engine.state.value
+            if (immediate is TtsState.Error || immediate is TtsState.Speaking) {
+                started.complete(immediate)
+            }
+            val startState = withTimeoutOrNull(15_000L) { started.await() }
+            if (startState == null || startState is TtsState.Error) {
+                engine.stop()
+                return false
+            }
+            val afterStart = engine.state.value
+            if (afterStart !is TtsState.Speaking) {
+                return afterStart !is TtsState.Error
+            }
+            val endState = withTimeoutOrNull(60_000L) { finished.await() }
+            return endState != null && endState !is TtsState.Error
+        } finally {
+            observer.cancel()
         }
-        val finished = withTimeoutOrNull(60_000L) {
-            engine.state.first { it !is TtsState.Speaking }
-        }
-        return finished != null && finished !is TtsState.Error
     }
 
     private fun enqueueSentence(sentence: String, autoRelisten: Boolean = true) {
@@ -777,7 +809,7 @@ class ConversationOrchestrator(
                     if (gen != turnGeneration) return@chat
                     streamed.append(delta)
                     _streamingText.value = VoiceActionParser.stripForStreaming(
-                        MemoryStore.extractMemoryTags(streamed.toString()).first
+                        MemoryStore.stripForStreaming(streamed.toString())
                     )
                     if (speakResponse) {
                         pendingSentence.append(delta)

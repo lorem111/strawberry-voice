@@ -37,24 +37,41 @@ class ConversationService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        try {
+        // Always satisfy Android's startForegroundService() contract BEFORE stopping,
+        // preventing ForegroundServiceDidNotStartInTimeException on fast start->stop transitions.
+        val startedForeground = try {
             val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             } else {
                 0
             }
             ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), type)
-        } catch (e: SecurityException) {
-            // Android 14+ requires RECORD_AUDIO to be granted before starting a microphone FGS
-            stopSelf()
-            return START_NOT_STICKY
+            isForegroundActive = true
+            true
+        } catch (e: Exception) {
+            isForegroundActive = false
+            false
+        }
+
+        if (!startedForeground || intent?.action == ACTION_STOP || !desiredActive) {
+            isForegroundActive = false
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
         }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        isForegroundActive = false
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        desiredActive = false
+        isForegroundActive = false
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
         super.onTaskRemoved(rootIntent)
     }
@@ -92,6 +109,11 @@ class ConversationService : Service() {
     companion object {
         private const val CHANNEL_ID = "conversation"
         private const val NOTIFICATION_ID = 1
+        const val ACTION_STOP = "com.lorem.strawberry.action.STOP_CONVERSATION_SERVICE"
+        @Volatile
+        var isForegroundActive = false
+        @Volatile
+        var desiredActive = false
     }
 }
 
@@ -103,9 +125,11 @@ class ConversationServiceController @Inject constructor(
 
     private var active = false
 
+    @Synchronized
     override fun setActive(active: Boolean) {
         if (this.active == active) return
         this.active = active
+        ConversationService.desiredActive = active
 
         val intent = Intent(context, ConversationService::class.java)
         try {
@@ -116,16 +140,22 @@ class ConversationServiceController @Inject constructor(
                 ) == PackageManager.PERMISSION_GRANTED
                 if (!hasMicPermission) {
                     this.active = false
+                    ConversationService.desiredActive = false
                     logger.d(TAG, "Skipping microphone FGS start without RECORD_AUDIO permission")
                     return
                 }
                 ContextCompat.startForegroundService(context, intent)
             } else {
-                context.stopService(intent)
+                // Only call stopService directly if the service has already entered foreground;
+                // otherwise desiredActive=false lets its imminent onStartCommand call startForeground()
+                // first and then cleanly stopSelf(), avoiding ForegroundServiceDidNotStartInTimeException.
+                if (ConversationService.isForegroundActive) {
+                    context.stopService(intent)
+                }
             }
         } catch (e: Exception) {
-            // E.g. FGS start restrictions when backgrounded — log, don't crash the loop
             this.active = false
+            ConversationService.desiredActive = false
             logger.w(TAG, "Foreground service toggle failed: ${e.message}")
         }
     }
