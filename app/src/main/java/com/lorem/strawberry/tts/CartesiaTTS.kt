@@ -10,6 +10,7 @@ import com.lorem.strawberry.settings.TtsEngineId
 import com.lorem.strawberry.telemetry.UsageLogger
 import io.ktor.client.*
 import io.ktor.client.engine.okhttp.*
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
@@ -35,6 +36,7 @@ import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
 @Serializable
@@ -72,9 +74,15 @@ class CartesiaTTS(
         install(ContentNegotiation) {
             json(Json { ignoreUnknownKeys = true })
         }
+        install(HttpTimeout) {
+            connectTimeoutMillis = 10_000
+            socketTimeoutMillis = 15_000
+            requestTimeoutMillis = 30_000
+        }
     }
 
     private val trackLock = Any()
+    private val trackGeneration = AtomicLong(0L)
     @Volatile
     private var audioTrack: AudioTrack? = null
     @Volatile
@@ -86,6 +94,7 @@ class CartesiaTTS(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var speakJob: Job? = null
+    private var endSessionJob: Job? = null
 
     private val prefetchLock = Any()
     private var prefetchedKey: String? = null
@@ -95,8 +104,11 @@ class CartesiaTTS(
     override val state: StateFlow<TtsState> = _state.asStateFlow()
 
     override val id: String = TtsEngineId.CARTESIA
+    @Volatile
     override var voice: String? = CartesiaVoices.DEFAULT
+    @Volatile
     override var useVoiceCommunication: Boolean = false
+    @Volatile
     override var speechRate: Float = 1.0f
 
     companion object {
@@ -110,6 +122,8 @@ class CartesiaTTS(
     private enum class Attempt { STREAMED, UNAUTHORIZED, FAILED }
 
     override fun beginSession() {
+        endSessionJob?.cancel()
+        endSessionJob = null
         sessionMode = true
         sessionFramesWritten = 0L
         clearPrefetch()
@@ -131,10 +145,18 @@ class CartesiaTTS(
     override fun endSession() {
         sessionMode = false
         clearPrefetch()
-        scope.launch {
-            drainPlaybackHead(maxWaitMs = 2500L)
-            releaseTrack()
-            if (_state.value is TtsState.Speaking) {
+        endSessionJob?.cancel()
+        val myGen = trackGeneration.get()
+        endSessionJob = scope.launch {
+            drainPlaybackHead(maxWaitMs = 2500L, expectedGeneration = myGen)
+            var released = false
+            synchronized(trackLock) {
+                if (trackGeneration.get() == myGen) {
+                    releaseTrackLocked()
+                    released = true
+                }
+            }
+            if (released && _state.value is TtsState.Speaking) {
                 _state.value = TtsState.Idle
             }
         }
@@ -142,12 +164,14 @@ class CartesiaTTS(
 
     override fun speak(text: String) {
         val voiceId = CartesiaVoices.resolveValid(voice)
+        endSessionJob?.cancel()
+        endSessionJob = null
         speakJob?.cancel()
         if (!sessionMode) {
             releaseTrack()
             sessionFramesWritten = 0L
         }
-        _state.value = TtsState.Idle
+        _state.value = TtsState.Speaking()
 
         val prefetchKey = "$voiceId|$speechRate|$text"
         val existingPrefetch = synchronized(prefetchLock) {
@@ -163,14 +187,18 @@ class CartesiaTTS(
 
         speakJob = scope.launch {
             try {
-                _state.value = TtsState.Speaking()
                 val startTime = System.currentTimeMillis()
 
                 // Fast path: if sentence was prefetched while previous sentence played, write straight to AudioTrack!
                 val prefetchedBytes = existingPrefetch?.await()
                 val streamed = if (prefetchedBytes != null && prefetchedBytes.size >= 4) {
-                    writePcmBytes(prefetchedBytes, startTime)
-                    true
+                    val ok = writePcmBytes(prefetchedBytes, startTime)
+                    if (!ok) {
+                        coroutineContext.ensureActive()
+                        releaseTrack()
+                        _state.value = TtsState.Error("Voice playback unavailable")
+                    }
+                    ok
                 } else {
                     streamAudio(text, voiceId, startTime)
                 }
@@ -183,11 +211,22 @@ class CartesiaTTS(
                         textLength = text.length
                     )
                     if (sessionMode) {
-                        // Keep AudioTrack alive for gapless next sentence; wait only until buffer has room
+                        // Keep AudioTrack alive for gapless next sentence; drain only at endSession()
                         _state.value = TtsState.Idle
                     } else {
-                        drainPlaybackHead(maxWaitMs = 2000L)
-                        cleanup()
+                        val myGen = trackGeneration.get()
+                        drainPlaybackHead(maxWaitMs = 2000L, expectedGeneration = myGen)
+                        coroutineContext.ensureActive()
+                        var released = false
+                        synchronized(trackLock) {
+                            if (trackGeneration.get() == myGen) {
+                                releaseTrackLocked()
+                                released = true
+                            }
+                        }
+                        if (released) {
+                            _state.value = TtsState.Idle
+                        }
                     }
                 }
             } catch (e: CancellationException) {
@@ -248,12 +287,12 @@ class CartesiaTTS(
         return attempt to (if (attempt == Attempt.STREAMED) out.toByteArray() else null)
     }
 
-    private suspend fun writePcmBytes(bytes: ByteArray, startTime: Long) {
-        val track = ensureAudioTrack()
+    private suspend fun writePcmBytes(bytes: ByteArray, startTime: Long): Boolean {
+        val trackGen = ensureAudioTrack()
         val latency = System.currentTimeMillis() - startTime
         _state.value = TtsState.Speaking(latencyMs = latency)
         val usable = (bytes.size / 4) * 4
-        if (usable <= 0) return
+        if (usable <= 0) return false
         val chunkBytes = 8192
         var offset = 0
         while (offset < usable) {
@@ -265,10 +304,39 @@ class CartesiaTTS(
                 .order(ByteOrder.LITTLE_ENDIAN)
                 .asFloatBuffer()
                 .get(floatBuffer)
-            val written = track.write(floatBuffer, 0, floatCount, AudioTrack.WRITE_BLOCKING)
-            if (written > 0) sessionFramesWritten += written
+            val written = writeFloatsSafe(trackGen, floatBuffer, floatCount)
+            if (written < 0) {
+                logger.w(TAG, "AudioTrack write failed (prefetched): code=$written")
+                return false
+            }
             offset += len
         }
+        return true
+    }
+
+    private suspend fun writeFloatsSafe(
+        expectedGeneration: Long,
+        floatBuffer: FloatArray,
+        floatCount: Int
+    ): Int {
+        var offset = 0
+        while (offset < floatCount) {
+            coroutineContext.ensureActive()
+            val written = synchronized(trackLock) {
+                if (trackGeneration.get() != expectedGeneration) return AudioTrack.ERROR_INVALID_OPERATION
+                val tr = audioTrack ?: return AudioTrack.ERROR_INVALID_OPERATION
+                if (tr.state != AudioTrack.STATE_INITIALIZED || tr.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    return AudioTrack.ERROR_INVALID_OPERATION
+                }
+                val w = tr.write(floatBuffer, offset, floatCount - offset, AudioTrack.WRITE_NON_BLOCKING)
+                if (w > 0) sessionFramesWritten += w
+                w
+            }
+            if (written < 0) return written
+            offset += written
+            if (written == 0) delay(10L)
+        }
+        return floatCount
     }
 
     private suspend fun streamAudio(text: String, voiceId: String, startTime: Long): Boolean {
@@ -343,7 +411,7 @@ class CartesiaTTS(
             val channel = response.bodyAsChannel()
             val buffer = ByteArray(8192)
             var carryOver = ByteArray(0)
-            var track: AudioTrack? = null
+            var trackGen = -1L
 
             try {
                 while (!channel.isClosedForRead) {
@@ -352,7 +420,7 @@ class CartesiaTTS(
                     if (bytesRead > 0) {
                         if (!firstChunkReceived) {
                             firstChunkReceived = true
-                            track = ensureAudioTrack()
+                            trackGen = ensureAudioTrack()
                             val latency = System.currentTimeMillis() - startTime
                             _state.value = TtsState.Speaking(latencyMs = latency)
                             logger.d(TAG, "First audio chunk received in ${latency}ms")
@@ -375,8 +443,12 @@ class CartesiaTTS(
                                 .asFloatBuffer()
                                 .get(floatBuffer)
 
-                            val written = track?.write(floatBuffer, 0, floatCount, AudioTrack.WRITE_BLOCKING) ?: 0
-                            if (written > 0) sessionFramesWritten += written
+                            val written = writeFloatsSafe(trackGen, floatBuffer, floatCount)
+                            if (written < 0) {
+                                logger.w(TAG, "AudioTrack write failed (stream): code=$written")
+                                result = Attempt.FAILED
+                                break
+                            }
                             totalBytesWritten += usableBytes
                         }
 
@@ -403,7 +475,7 @@ class CartesiaTTS(
         return result
     }
 
-    private fun ensureAudioTrack(): AudioTrack = synchronized(trackLock) {
+    private fun ensureAudioTrack(): Long = synchronized(trackLock) {
         val existing = audioTrack
         if (existing != null &&
             existing.state == AudioTrack.STATE_INITIALIZED &&
@@ -412,7 +484,7 @@ class CartesiaTTS(
             if (existing.playState != AudioTrack.PLAYSTATE_PLAYING) {
                 existing.play()
             }
-            return existing
+            return trackGeneration.get()
         }
 
         releaseTrackLocked()
@@ -449,15 +521,16 @@ class CartesiaTTS(
         audioTrack = created
         trackVoiceComm = useVoiceCommunication
         sessionFramesWritten = 0L
-        created
+        trackGeneration.get()
     }
 
-    private suspend fun drainPlaybackHead(maxWaitMs: Long) {
+    private suspend fun drainPlaybackHead(maxWaitMs: Long, expectedGeneration: Long) {
         val targetFrames = sessionFramesWritten
         if (targetFrames <= 0L) return
         val deadline = System.currentTimeMillis() + maxWaitMs
         while (System.currentTimeMillis() < deadline) {
             val head = synchronized(trackLock) {
+                if (trackGeneration.get() != expectedGeneration) return
                 val tr = audioTrack ?: return
                 if (tr.playState != AudioTrack.PLAYSTATE_PLAYING) return
                 tr.playbackHeadPosition.toLong() and 0xFFFFFFFFL
@@ -468,6 +541,7 @@ class CartesiaTTS(
     }
 
     private fun releaseTrackLocked() {
+        trackGeneration.incrementAndGet()
         try {
             audioTrack?.stop()
         } catch (_: Exception) {
@@ -496,6 +570,8 @@ class CartesiaTTS(
     override fun stop() {
         sessionMode = false
         clearPrefetch()
+        endSessionJob?.cancel()
+        endSessionJob = null
         speakJob?.cancel()
         speakJob = null
         cleanup()
