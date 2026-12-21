@@ -48,7 +48,7 @@ class MemoryStore @Inject constructor(
         private val KEY_MEMORIES_JSON = stringPreferencesKey("memories_json")
         private val MEMORY_TAG = Regex("\\[MEMORY:([^\\]]+)]", RegexOption.IGNORE_CASE)
         private val REMEMBER_PHRASE = Regex(
-            """^(?:please\s+)?remember\s+(?:that\s+)?(.+)$""",
+            """^(?:please\s+)?remember\s+that\s+(.+)$""",
             RegexOption.IGNORE_CASE
         )
 
@@ -63,9 +63,24 @@ class MemoryStore @Inject constructor(
             return cleaned to facts
         }
 
-        /** Direct explicit "Remember that ..." user command extractor. */
+        /** Strips partial/complete `[MEMORY:...]` tags during live streaming so raw tags never flash. */
+        fun stripForStreaming(text: String): String {
+            val withoutComplete = MEMORY_TAG.replace(text, "")
+            val partialIdx = withoutComplete.lastIndexOf('[')
+            if (partialIdx >= 0 && withoutComplete.indexOf(']', partialIdx) == -1) {
+                val tail = withoutComplete.substring(partialIdx).uppercase()
+                if (tail.startsWith("[MEMORY:") || "[MEMORY:".startsWith(tail)) {
+                    return withoutComplete.substring(0, partialIdx).trimEnd()
+                }
+            }
+            return withoutComplete.trimEnd()
+        }
+
+        /** Direct explicit "Remember that ..." user command extractor (ignores questions). */
         fun extractExplicitRemember(userText: String): String? {
-            val m = REMEMBER_PHRASE.matchEntire(userText.trim().trimEnd('.', '!')) ?: return null
+            val trimmed = userText.trim()
+            if (trimmed.endsWith("?")) return null
+            val m = REMEMBER_PHRASE.matchEntire(trimmed.trimEnd('.', '!')) ?: return null
             val fact = m.groupValues[1].trim()
             return fact.takeIf { it.length in 3..160 }
         }
