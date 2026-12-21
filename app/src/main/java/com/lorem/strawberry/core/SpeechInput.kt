@@ -27,6 +27,9 @@ interface SpeechInput {
     /** Start listening without the system beep (auto-restarts after TTS). */
     fun startListeningSilent()
 
+    /** Start listening without muting media playback (used for barge-in while TTS is speaking). */
+    fun startListeningForBargeIn() = startListeningSilent()
+
     fun stopListening()
 
     fun resetState()
