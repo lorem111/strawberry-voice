@@ -4,11 +4,14 @@ import com.lorem.strawberry.auth.SecureStorage
 import com.lorem.strawberry.core.ChatStore
 import com.lorem.strawberry.core.ChatSummary
 import com.lorem.strawberry.core.StoredMessage
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -78,7 +81,11 @@ class RoomChatStore @Inject constructor(
     }
 
     override suspend fun deleteChat(chatId: Long) {
+        val imagePaths = runCatching { dao.imagePathsForChat(chatId) }.getOrDefault(emptyList())
         dao.deleteChat(chatId)
+        withContext(Dispatchers.IO) {
+            deleteImageFiles(imagePaths)
+        }
     }
 
     override suspend fun adoptGuestChatsToCurrentOwner() {
@@ -89,7 +96,27 @@ class RoomChatStore @Inject constructor(
     }
 
     override suspend fun deleteAllChatsForCurrentOwner() {
-        dao.deleteChatsForOwner(currentOwnerId())
+        val owner = currentOwnerId()
+        val imagePaths = runCatching { dao.imagePathsForOwner(owner) }.getOrDefault(emptyList())
+        dao.deleteChatsForOwner(owner)
+        withContext(Dispatchers.IO) {
+            deleteImageFiles(imagePaths)
+        }
+    }
+
+    private fun deleteImageFiles(rawImagePaths: List<String>) {
+        rawImagePaths.asSequence()
+            .flatMap { it.split("\n").asSequence() }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .forEach { path ->
+                runCatching {
+                    val file = File(path)
+                    if (file.parentFile?.name == "chat_images") {
+                        file.delete()
+                    }
+                }
+            }
     }
 
     private fun ChatMessageEntity.toStored() = StoredMessage(

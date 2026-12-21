@@ -3,6 +3,8 @@ package com.lorem.strawberry.chat
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.util.Base64
 import com.lorem.strawberry.core.AppLogger
@@ -13,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.max
@@ -58,12 +61,16 @@ class ImageStore @Inject constructor(
                 BitmapFactory.decodeStream(it, null, decodeOptions)
             } ?: return@withContext null
 
-            val scaled = scaleDown(bitmap)
-            val file = File(imagesDir, "img_${System.currentTimeMillis()}.jpg")
+            val orientation = readExifOrientation(uri)
+            val rotated = applyExifRotation(bitmap, orientation)
+            if (rotated !== bitmap) bitmap.recycle()
+
+            val scaled = scaleDown(rotated)
+            val file = File(imagesDir, "img_${UUID.randomUUID()}.jpg")
             FileOutputStream(file).use { out ->
                 scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
             }
-            if (scaled !== bitmap) bitmap.recycle()
+            if (scaled !== rotated) rotated.recycle()
             scaled.recycle()
 
             logger.d(TAG, "Imported image: ${file.name} (${file.length() / 1024} KB)")
@@ -72,6 +79,38 @@ class ImageStore @Inject constructor(
             logger.e(TAG, "Failed to import image", e)
             null
         }
+    }
+
+    private fun readExifOrientation(uri: Uri): Int = runCatching {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            ExifInterface(stream).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } ?: ExifInterface.ORIENTATION_NORMAL
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    private fun applyExifRotation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return bitmap
+        }
+        return runCatching {
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        }.getOrDefault(bitmap)
     }
 
     private fun scaleDown(bitmap: Bitmap): Bitmap {

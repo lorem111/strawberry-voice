@@ -64,6 +64,16 @@ interface ChatDao {
     @Query("UPDATE chats SET ownerId = :newOwnerId WHERE ownerId = :fromOwnerId")
     suspend fun reassignOwner(fromOwnerId: String, newOwnerId: String)
 
+    @Query("SELECT imagePath FROM messages WHERE chatId = :chatId AND imagePath IS NOT NULL")
+    suspend fun imagePathsForChat(chatId: Long): List<String>
+
+    @Query(
+        "SELECT m.imagePath FROM messages m " +
+            "INNER JOIN chats c ON m.chatId = c.id " +
+            "WHERE c.ownerId = :ownerId AND m.imagePath IS NOT NULL"
+    )
+    suspend fun imagePathsForOwner(ownerId: String): List<String>
+
     @Query("DELETE FROM chats WHERE id = :chatId")
     suspend fun deleteChat(chatId: Long)
 
