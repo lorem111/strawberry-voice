@@ -48,9 +48,11 @@ class BluetoothScoManager @Inject constructor(
     val scoState: StateFlow<ScoState> = _scoState.asStateFlow()
 
     private var armed = false
+    @Volatile private var didSetCommunicationMode = false
     private var scoReceiver: BroadcastReceiver? = null
     private var deviceCallback: AudioDeviceCallback? = null
 
+    private val keepaliveLock = Any()
     private var silentAudioThread: Thread? = null
     @Volatile private var playingSilence = false
 
@@ -96,11 +98,19 @@ class BluetoothScoManager @Inject constructor(
 
     private fun engageSco() {
         if (_isActive.value) return
+        val currentMode = audioManager.mode
+        if (currentMode == AudioManager.MODE_IN_CALL || currentMode == AudioManager.MODE_RINGTONE) {
+            logger.d(TAG, "Skipping Car Mode SCO engage during active call/ringtone (mode=$currentMode)")
+            return
+        }
         val btDevice = findBluetoothScoDevice() ?: return
 
         logger.i(TAG, "Engaging Bluetooth Car Mode SCO on ${btDevice.productName}")
         try {
-            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (currentMode != AudioManager.MODE_IN_COMMUNICATION) {
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                didSetCommunicationMode = true
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val ok = audioManager.setCommunicationDevice(btDevice)
                 if (ok) {
@@ -130,7 +140,7 @@ class BluetoothScoManager @Inject constructor(
     }
 
     private fun disengageSco(keepErrorState: Boolean = false) {
-        if (!_isActive.value && audioManager.mode == AudioManager.MODE_NORMAL) return
+        if (!_isActive.value && !didSetCommunicationMode) return
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 runCatching { audioManager.clearCommunicationDevice() }
@@ -140,11 +150,16 @@ class BluetoothScoManager @Inject constructor(
                 audioManager.isBluetoothScoOn = false
                 audioManager.stopBluetoothSco()
             }
-            audioManager.mode = AudioManager.MODE_NORMAL
+            if (didSetCommunicationMode) {
+                if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
+                    audioManager.mode = AudioManager.MODE_NORMAL
+                }
+                didSetCommunicationMode = false
+            }
             unregisterScoReceiver()
             _isActive.value = false
             _scoState.value = if (keepErrorState) ScoState.ERROR else ScoState.DISCONNECTED
-            logger.d(TAG, "Bluetooth SCO disengaged (MODE_NORMAL restored)")
+            logger.d(TAG, "Bluetooth SCO disengaged")
         } catch (e: Exception) {
             logger.e(TAG, "Error during SCO disengage", e)
         }
@@ -211,7 +226,7 @@ class BluetoothScoManager @Inject constructor(
 
     fun isBluetoothScoAvailable(): Boolean = findBluetoothScoDevice() != null
 
-    override fun startKeepalive() {
+    override fun startKeepalive() = synchronized(keepaliveLock) {
         if (playingSilence || !_isActive.value) return
         logger.d(TAG, "Starting silent audio to keep SCO alive")
         playingSilence = true
@@ -224,7 +239,7 @@ class BluetoothScoManager @Inject constructor(
                     sampleRate,
                     AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT
-                )
+                ).coerceAtLeast(1024)
                 track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
@@ -245,7 +260,7 @@ class BluetoothScoManager @Inject constructor(
 
                 track.play()
                 val silentBuffer = ByteArray(bufferSize)
-                while (playingSilence && track.state == AudioTrack.STATE_INITIALIZED) {
+                while (playingSilence && !Thread.currentThread().isInterrupted && track.state == AudioTrack.STATE_INITIALIZED) {
                     track.write(silentBuffer, 0, silentBuffer.size)
                 }
             } catch (e: Exception) {
@@ -258,11 +273,13 @@ class BluetoothScoManager @Inject constructor(
     }
 
     override fun stopKeepalive() {
-        if (!playingSilence) return
-        playingSilence = false
-        val t = silentAudioThread
-        silentAudioThread = null
-        t?.interrupt()
+        synchronized(keepaliveLock) {
+            if (!playingSilence) return
+            playingSilence = false
+            val t = silentAudioThread
+            silentAudioThread = null
+            t?.interrupt()
+        }
     }
 
     override fun destroy() {

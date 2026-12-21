@@ -56,8 +56,17 @@ class SpeechRecognizerManager @Inject constructor(
     private var shouldAutoRestart: Boolean = true
 
     // Track if we muted audio (to restore it)
+    @Volatile
     private var didMuteAudio: Boolean = false
     private val unmuteSafetyRunnable = Runnable { unmuteBeep() }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
 
     private val recognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
@@ -206,6 +215,22 @@ class SpeechRecognizerManager @Inject constructor(
         startListeningInternal(silent = true)
     }
 
+    /**
+     * Start listening for barge-in while TTS is speaking — never mutes STREAM_MUSIC.
+     */
+    override fun startListeningForBargeIn() {
+        logger.d(TAG, "startListeningForBargeIn() called")
+        retryCount = 0
+        shouldAutoRestart = true
+        lastWasSilent = false
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            logger.e(TAG, "Speech recognition not available")
+            _state.value = SpeechState.Error("Speech recognition not available")
+            return
+        }
+        startListeningInternal(silent = false)
+    }
+
     private fun startListeningInternal(silent: Boolean = false) {
         logger.d(TAG, "startListeningInternal() called, retryCount: $retryCount, silent: $silent")
 
@@ -215,6 +240,7 @@ class SpeechRecognizerManager @Inject constructor(
         }
 
         mainHandler.post {
+            if (!shouldAutoRestart) return@post
             try {
                 logger.d(TAG, "Destroying old recognizer")
                 speechRecognizer?.destroy()
@@ -222,6 +248,7 @@ class SpeechRecognizerManager @Inject constructor(
 
                 // Small delay to let the old recognizer fully release
                 mainHandler.postDelayed({
+                    if (!shouldAutoRestart) return@postDelayed
                     try {
                         logger.d(TAG, "Creating new SpeechRecognizer")
                         speechRecognizer = createExternalSpeechRecognizer()
@@ -286,17 +313,17 @@ class SpeechRecognizerManager @Inject constructor(
     override fun stopListening() {
         shouldAutoRestart = false
         _audioLevel.value = 0f
-        mainHandler.removeCallbacksAndMessages(null)
-        unmuteBeep()
-        mainHandler.post {
+        runOnMain {
+            mainHandler.removeCallbacksAndMessages(null)
+            unmuteBeep()
             try {
                 speechRecognizer?.cancel()
             } catch (e: Exception) {
                 logger.w(TAG, "Error cancelling recognizer: ${e.message}")
             }
-        }
-        if (_state.value is SpeechState.Listening) {
-            _state.value = SpeechState.Idle
+            if (_state.value is SpeechState.Listening) {
+                _state.value = SpeechState.Idle
+            }
         }
     }
 
@@ -323,28 +350,32 @@ class SpeechRecognizerManager @Inject constructor(
 
     override fun destroy() {
         shouldAutoRestart = false
-        unmuteBeep() // Ensure we don't leave audio muted
-        speechRecognizer?.destroy()
-        speechRecognizer = null
+        runOnMain {
+            mainHandler.removeCallbacksAndMessages(null)
+            unmuteBeep() // Ensure we don't leave audio muted
+            speechRecognizer?.destroy()
+            speechRecognizer = null
+        }
     }
 
     /**
      * Mute the beep sound that plays when speech recognition starts.
-     * Only used in continuous mode to avoid repeated beeps.
+     * Only used in continuous mode to avoid repeated beeps, and never while
+     * media/TTS audio is playing or when the user already muted STREAM_MUSIC.
      */
-    @Suppress("DEPRECATION")
     private fun muteBeep() {
         try {
-            // Use adjustStreamVolume with ADJUST_MUTE for newer APIs
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-                audioManager.adjustStreamVolume(
-                    AudioManager.STREAM_MUSIC,
-                    AudioManager.ADJUST_MUTE,
-                    0
-                )
-            } else {
-                audioManager.setStreamMute(AudioManager.STREAM_MUSIC, true)
+            if (didMuteAudio) return
+            val alreadyMuted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+            if (alreadyMuted || audioManager.isMusicActive) {
+                logger.d(TAG, "Skipping beep mute (alreadyMuted=$alreadyMuted, musicActive=${audioManager.isMusicActive})")
+                return
             }
+            audioManager.adjustStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                AudioManager.ADJUST_MUTE,
+                0
+            )
             didMuteAudio = true
             mainHandler.removeCallbacks(unmuteSafetyRunnable)
             mainHandler.postDelayed(unmuteSafetyRunnable, 1500)
@@ -357,20 +388,15 @@ class SpeechRecognizerManager @Inject constructor(
     /**
      * Unmute the audio after speech recognition has started.
      */
-    @Suppress("DEPRECATION")
     private fun unmuteBeep() {
         mainHandler.removeCallbacks(unmuteSafetyRunnable)
         if (!didMuteAudio) return
         try {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-                audioManager.adjustStreamVolume(
-                    AudioManager.STREAM_MUSIC,
-                    AudioManager.ADJUST_UNMUTE,
-                    0
-                )
-            } else {
-                audioManager.setStreamMute(AudioManager.STREAM_MUSIC, false)
-            }
+            audioManager.adjustStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                AudioManager.ADJUST_UNMUTE,
+                0
+            )
             didMuteAudio = false
             logger.d(TAG, "Unmuted beep sound")
         } catch (e: Exception) {
