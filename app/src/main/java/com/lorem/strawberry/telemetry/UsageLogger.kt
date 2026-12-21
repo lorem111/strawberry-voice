@@ -42,7 +42,9 @@ object UsageLogger {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
     private var userEmail: String? = null
+    @Volatile
     private var sessionToken: String? = null
 
     fun setUserEmail(email: String?) {
