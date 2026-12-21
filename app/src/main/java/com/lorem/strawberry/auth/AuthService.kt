@@ -23,7 +23,7 @@ data class AuthRequest(
 @Serializable
 data class AuthUser(
     val email: String,
-    val name: String,
+    val name: String = "",
     val picture: String? = null
 )
 
@@ -97,6 +97,7 @@ class AuthService @Inject constructor() {
             json(Json {
                 ignoreUnknownKeys = true
                 isLenient = true
+                coerceInputValues = true
             })
         }
         install(HttpTimeout) {
@@ -113,11 +114,16 @@ class AuthService @Inject constructor() {
                 setBody(GuestAuthRequest(installId = installId))
             }
 
-            val guestResponse: GuestAuthResponse = response.body()
-            if (guestResponse.success && !guestResponse.openRouterKey.isNullOrBlank()) {
+            val guestResponse = runCatching { response.body<GuestAuthResponse>() }.getOrNull()
+            if (!response.status.isSuccess()) {
+                return Result.failure(
+                    Exception(guestResponse?.error ?: "Could not start Guest Mode (${response.status.value})")
+                )
+            }
+            if (guestResponse != null && guestResponse.success && !guestResponse.openRouterKey.isNullOrBlank()) {
                 Result.success(guestResponse)
             } else {
-                Result.failure(Exception(guestResponse.error ?: "Could not start Guest Mode"))
+                Result.failure(Exception(guestResponse?.error ?: "Could not start Guest Mode"))
             }
         } catch (e: CancellationException) {
             throw e
@@ -133,12 +139,16 @@ class AuthService @Inject constructor() {
                 setBody(AuthRequest(idToken = googleIdToken))
             }
 
-            val authResponse: AuthResponse = response.body()
-
-            if (authResponse.success) {
+            val authResponse = runCatching { response.body<AuthResponse>() }.getOrNull()
+            if (!response.status.isSuccess()) {
+                return Result.failure(
+                    Exception(authResponse?.error ?: "Authentication failed (${response.status.value})")
+                )
+            }
+            if (authResponse != null && authResponse.success) {
                 Result.success(authResponse)
             } else {
-                Result.failure(Exception(authResponse.error ?: "Authentication failed"))
+                Result.failure(Exception(authResponse?.error ?: "Authentication failed"))
             }
         } catch (e: CancellationException) {
             throw e
@@ -181,7 +191,16 @@ class AuthService @Inject constructor() {
                 header(HttpHeaders.Authorization, "Bearer $sessionToken")
                 setBody(VerifyPurchaseRequest(purchaseToken = purchaseToken, productId = productId))
             }
-            Result.success(response.body())
+            val body = runCatching { response.body<VerifyPurchaseResponse>() }.getOrNull()
+            if (!response.status.isSuccess()) {
+                return Result.failure(
+                    Exception(body?.error ?: "Could not verify purchase (${response.status.value})")
+                )
+            }
+            if (body == null) {
+                return Result.failure(Exception("Unexpected response verifying purchase"))
+            }
+            Result.success(body)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -198,11 +217,13 @@ class AuthService @Inject constructor() {
             val response = client.delete("${BuildConfig.AUTH_SERVER_URL}/api/delete-account") {
                 header(HttpHeaders.Authorization, "Bearer $sessionToken")
             }
-            val body: DeleteAccountResponse = response.body()
-            if (response.status.isSuccess() && body.success) {
+            val body = runCatching { response.body<DeleteAccountResponse>() }.getOrNull()
+            if (response.status.isSuccess() && body?.success == true) {
                 Result.success(body)
             } else {
-                Result.failure(Exception(body.error ?: "Could not delete account"))
+                Result.failure(
+                    Exception(body?.error ?: "Could not delete account (${response.status.value})")
+                )
             }
         } catch (e: CancellationException) {
             throw e

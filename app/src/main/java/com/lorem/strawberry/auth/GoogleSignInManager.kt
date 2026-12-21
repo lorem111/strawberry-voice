@@ -10,7 +10,9 @@ import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.lorem.strawberry.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 
 private const val TAG = "GoogleSignInManager"
@@ -20,22 +22,30 @@ class SignInCancelledException : Exception("Sign-in cancelled")
 
 class GoogleSignInManager(context: Context) {
 
-    private val googleSignInClient: GoogleSignInClient
+    private val googleSignInClient: GoogleSignInClient? =
+        if (BuildConfig.GOOGLE_WEB_CLIENT_ID.isBlank()) {
+            Log.e(TAG, "GOOGLE_WEB_CLIENT_ID is blank — Google Sign-In is not configured")
+            null
+        } else {
+            runCatching {
+                val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+                    .requestIdToken(BuildConfig.GOOGLE_WEB_CLIENT_ID)
+                    .requestEmail()
+                    .build()
+                GoogleSignIn.getClient(context, gso)
+            }.onFailure { e ->
+                Log.e(TAG, "Failed to initialize GoogleSignInClient", e)
+            }.getOrNull()
+        }
 
-    init {
-        val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
-            .requestIdToken(BuildConfig.GOOGLE_WEB_CLIENT_ID)
-            .requestEmail()
-            .build()
-
-        googleSignInClient = GoogleSignIn.getClient(context, gso)
-    }
-
-    fun getSignInIntent(): Intent {
-        return googleSignInClient.signInIntent
+    fun getSignInIntent(): Intent? {
+        return googleSignInClient?.signInIntent
     }
 
     fun handleSignInResult(data: Intent?): Result<String> {
+        if (googleSignInClient == null) {
+            return Result.failure(Exception("Google Sign-In isn't configured in this build."))
+        }
         return try {
             val task = GoogleSignIn.getSignedInAccountFromIntent(data)
             val account = task.getResult(ApiException::class.java)
@@ -54,13 +64,28 @@ class GoogleSignInManager(context: Context) {
                 Log.d(TAG, "User cancelled Google account picker")
                 Result.failure(SignInCancelledException())
             } else {
-                Log.e(TAG, "Google sign-in failed with status code ${e.statusCode}")
+                Log.e(TAG, "Google sign-in failed with status code ${e.statusCode}", e)
                 val friendly = when (e.statusCode) {
-                    CommonStatusCodes.NETWORK_ERROR -> "Network error — please check your connection and try again."
-                    else -> "Couldn't sign in with Google. Please try again."
+                    CommonStatusCodes.DEVELOPER_ERROR ->
+                        "Google Sign-In configuration error. Please update the app or try again later (code 10)."
+                    GoogleSignInStatusCodes.SIGN_IN_FAILED ->
+                        "Google Sign-In failed on this device. Please check Google Play Services and try again (code 12500)."
+                    GoogleSignInStatusCodes.SIGN_IN_CURRENTLY_IN_PROGRESS ->
+                        "Sign-in is already in progress. Please wait a moment and try again (code 12502)."
+                    CommonStatusCodes.NETWORK_ERROR ->
+                        "Network error — please check your connection and try again."
+                    CommonStatusCodes.INTERNAL_ERROR ->
+                        "Google Sign-In hit a temporary error. Please try again (code 8)."
+                    CommonStatusCodes.TIMEOUT ->
+                        "Google Sign-In timed out. Please try again (code 15)."
+                    else ->
+                        "Couldn't sign in with Google. Please try again (code ${e.statusCode})."
                 }
                 Result.failure(Exception(friendly))
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "Unexpected error handling Google sign-in result", e)
+            Result.failure(Exception("Couldn't sign in with Google. Please try again."))
         }
     }
 
@@ -68,34 +93,49 @@ class GoogleSignInManager(context: Context) {
      * Silently obtain a fresh ID token for the already-signed-in Google account,
      * without showing UI.
      */
-    suspend fun silentSignIn(): Result<String> = suspendCancellableCoroutine { cont ->
-        googleSignInClient.silentSignIn().addOnCompleteListener { task ->
-            try {
-                val account = task.getResult(ApiException::class.java)
-                val idToken = account?.idToken
-                if (idToken != null) {
-                    if (cont.isActive) cont.resume(Result.success(idToken))
-                } else {
-                    if (cont.isActive) cont.resume(Result.failure(Exception("Silent sign-in returned no ID token")))
+    suspend fun silentSignIn(): Result<String> {
+        val client = googleSignInClient
+            ?: return Result.failure(Exception("Google Sign-In isn't configured in this build."))
+        return suspendCancellableCoroutine { cont ->
+            client.silentSignIn().addOnCompleteListener { task ->
+                try {
+                    val account = task.getResult(ApiException::class.java)
+                    val idToken = account?.idToken
+                    if (idToken != null) {
+                        if (cont.isActive) cont.resume(Result.success(idToken))
+                    } else {
+                        if (cont.isActive) cont.resume(Result.failure(Exception("Silent sign-in returned no ID token")))
+                    }
+                } catch (e: Exception) {
+                    Log.d(TAG, "Silent sign-in unavailable")
+                    if (cont.isActive) cont.resume(Result.failure(e))
                 }
-            } catch (e: Exception) {
-                Log.d(TAG, "Silent sign-in unavailable")
-                if (cont.isActive) cont.resume(Result.failure(e))
             }
         }
     }
 
     /**
      * Clears the cached default account in Google Play Services and awaits completion
-     * so the next sign-in intent always opens the account picker.
+     * (bounded by a 3s timeout) so the next sign-in intent always opens the account picker
+     * without hanging on GMS binder stalls.
      */
-    suspend fun signOutForAccountPicker() = suspendCancellableCoroutine { cont ->
-        googleSignInClient.signOut().addOnCompleteListener {
-            if (cont.isActive) cont.resume(Unit)
+    suspend fun signOutForAccountPicker() {
+        val client = googleSignInClient ?: return
+        withTimeoutOrNull(3_000L) {
+            runCatching {
+                suspendCancellableCoroutine { cont ->
+                    client.signOut().addOnCompleteListener {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+                }
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+                Log.w(TAG, "signOutForAccountPicker failed: ${e.message}")
+            }
         }
     }
 
     fun signOut() {
-        googleSignInClient.signOut()
+        runCatching { googleSignInClient?.signOut() }
     }
 }

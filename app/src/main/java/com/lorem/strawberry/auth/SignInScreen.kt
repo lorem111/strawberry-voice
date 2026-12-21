@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -16,6 +17,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.lorem.strawberry.settings.OledPillTopBar
 import com.lorem.strawberry.telemetry.UsageLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 private const val TAG = "SignInScreen"
@@ -33,7 +35,7 @@ fun SignInScreen(
 
     val googleSignInManager = remember { GoogleSignInManager(context) }
 
-    var isLoading by remember { mutableStateOf(false) }
+    var isLoading by rememberSaveable { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
     val signInLauncher = rememberLauncherForActivityResult(
@@ -67,6 +69,8 @@ fun SignInScreen(
                                 isLoading = false
                             }
                         )
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         Log.e(TAG, "Auth request failed: ${e.message}", e)
                         error = "Couldn't complete sign-in. Please try again."
@@ -94,7 +98,18 @@ fun SignInScreen(
         scope.launch {
             googleSignInManager.signOutForAccountPicker()
             val signInIntent = googleSignInManager.getSignInIntent()
-            signInLauncher.launch(signInIntent)
+            if (signInIntent == null) {
+                isLoading = false
+                error = "Google Sign-In isn't configured in this build."
+                return@launch
+            }
+            runCatching {
+                signInLauncher.launch(signInIntent)
+            }.onFailure { e ->
+                Log.e(TAG, "Failed to launch Google Sign-In intent", e)
+                isLoading = false
+                error = "Google Sign-In isn't available on this device."
+            }
         }
     }
 

@@ -9,8 +9,9 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.conflate
 import java.security.KeyStore
-import java.time.Instant
+import java.time.OffsetDateTime
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
@@ -47,7 +48,7 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
     private fun createOrRecoverPrefs(context: Context): SharedPreferences {
         return try {
             createEncryptedPrefs(context)
-        } catch (firstError: Exception) {
+        } catch (firstError: Throwable) {
             Log.w(TAG, "EncryptedSharedPreferences corrupted or keystore invalidated; resetting cleanly", firstError)
             runCatching { context.deleteSharedPreferences(PREFS_FILE_NAME) }
             runCatching {
@@ -59,7 +60,7 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
             }
             try {
                 createEncryptedPrefs(context)
-            } catch (secondError: Exception) {
+            } catch (secondError: Throwable) {
                 // Absolute last-resort fallback so a broken vendor keystore never causes an infinite crash loop
                 Log.e(TAG, "Android Keystore unavailable; falling back to private SharedPreferences", secondError)
                 context.getSharedPreferences("${PREFS_FILE_NAME}_fallback", Context.MODE_PRIVATE)
@@ -101,7 +102,7 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
         securePrefs.registerOnSharedPreferenceChangeListener(listener)
         trySend(Unit)
         awaitClose { securePrefs.unregisterOnSharedPreferenceChangeListener(listener) }
-    }
+    }.conflate()
 
     var openRouterApiKey: String?
         get() = securePrefs.getString(KEY_OPENROUTER_API_KEY, null)
@@ -117,11 +118,13 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
         get() = securePrefs.getString(KEY_CARTESIA_EXPIRES_AT, null)
         set(value) = securePrefs.edit().putString(KEY_CARTESIA_EXPIRES_AT, value).apply()
 
+    private fun parseIsoToEpochMs(raw: String?): Long? = raw?.let {
+        try { OffsetDateTime.parse(it).toInstant().toEpochMilli() } catch (_: Exception) { null }
+    }
+
     /** [cartesiaExpiresAt] parsed to epoch millis, or null if unset/unparseable. */
     val cartesiaExpiresAtMs: Long?
-        get() = cartesiaExpiresAt?.let {
-            try { Instant.parse(it).toEpochMilli() } catch (_: Exception) { null }
-        }
+        get() = parseIsoToEpochMs(cartesiaExpiresAt)
 
     /** Write the Cartesia token and its expiry in a single commit so a reader never
      * observes a new token paired with an old expiry (or vice versa). */
@@ -173,9 +176,7 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
             if (!isSignedIn) return false
             if (hasFeatureFlag(FLAG_PRO)) return true
             if (!securePrefs.getBoolean(KEY_IS_PRO, false)) return false
-            val expMs = proExpiresAt?.let {
-                try { Instant.parse(it).toEpochMilli() } catch (_: Exception) { null }
-            }
+            val expMs = parseIsoToEpochMs(proExpiresAt)
             // If an expiry timestamp exists and is in the past, treat Pro as lapsed
             return expMs == null || expMs > System.currentTimeMillis()
         }
@@ -261,9 +262,16 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
             )
             .putString(KEY_PRO_EXPIRES_AT, response.proExpiresAt)
 
-        // sessionToken may be absent on a partial re-auth; only overwrite when present
-        response.sessionToken?.takeIf { it.isNotBlank() }?.let {
-            editor.putString(KEY_SESSION_TOKEN, it)
+        val previousEmail = securePrefs.getString(KEY_USER_EMAIL, null)?.trim()?.lowercase()
+        val newEmail = response.user?.email?.trim()?.lowercase()
+        val switchingAccount = newEmail != null && previousEmail != newEmail
+
+        // sessionToken may be absent on a partial re-auth; only preserve when staying on the same account
+        val newSessionToken = response.sessionToken?.takeIf { it.isNotBlank() }
+        if (newSessionToken != null) {
+            editor.putString(KEY_SESSION_TOKEN, newSessionToken)
+        } else if (switchingAccount) {
+            editor.remove(KEY_SESSION_TOKEN)
         }
         response.user?.let { user ->
             editor.putString(KEY_USER_EMAIL, user.email)
