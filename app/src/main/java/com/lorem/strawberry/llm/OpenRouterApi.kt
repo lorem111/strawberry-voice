@@ -10,7 +10,7 @@ import com.lorem.strawberry.settings.LlmModelId
 import com.lorem.strawberry.telemetry.UsageLogger
 import io.ktor.client.*
 import io.ktor.client.call.*
-import io.ktor.client.engine.android.*
+import io.ktor.client.engine.okhttp.*
 import io.ktor.client.plugins.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.plugins.logging.*
@@ -20,7 +20,9 @@ import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import io.ktor.utils.io.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -121,7 +123,7 @@ class OpenRouterApi(
     var model: String = LlmModelId.GUEST_FREE
 ) : LlmClient {
 
-    private val client = HttpClient(Android) {
+    private val client = HttpClient(OkHttp) {
         install(ContentNegotiation) {
             json(Json {
                 ignoreUnknownKeys = true
@@ -190,11 +192,13 @@ class OpenRouterApi(
         systemPrompt: String?,
         onDelta: ((String) -> Unit)?
     ): Result<LlmReply> {
-        val messages = buildList {
-            if (systemPrompt != null) {
-                add(OrRequestMessage(role = "system", content = JsonPrimitive(systemPrompt)))
+        val messages = withContext(Dispatchers.IO) {
+            buildList {
+                if (systemPrompt != null) {
+                    add(OrRequestMessage(role = "system", content = JsonPrimitive(systemPrompt)))
+                }
+                history.forEach { add(it.toRequestMessage()) }
             }
-            history.forEach { add(it.toRequestMessage()) }
         }
         return if (onDelta != null) {
             chatStreaming(messages, onDelta)
@@ -294,8 +298,8 @@ class OpenRouterApi(
                     val channel = response.bodyAsChannel()
                     while (!channel.isClosedForRead) {
                         val line = channel.readUTF8Line() ?: break
-                        if (!line.startsWith("data: ")) continue
-                        val payload = line.removePrefix("data: ").trim()
+                        if (!line.startsWith("data:")) continue
+                        val payload = line.removePrefix("data:").trim()
                         if (payload == "[DONE]") break
 
                         val chunk = try {
