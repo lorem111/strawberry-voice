@@ -2,6 +2,8 @@ package com.lorem.strawberry.billing
 
 import android.app.Activity
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.android.billingclient.api.AcknowledgePurchaseParams
 import com.android.billingclient.api.BillingClient
 import com.android.billingclient.api.BillingClientStateListener
@@ -27,7 +29,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.security.MessageDigest
+import java.time.OffsetDateTime
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -91,9 +96,10 @@ class BillingManager @Inject constructor(
     )
     val uiState: StateFlow<BillingUiState> = _uiState.asStateFlow()
 
-    private var proProductDetails: ProductDetails? = null
-    private var isConnecting = false
-    private var pendingRestoreAfterConnect = false
+    private val purchaseMutex = Mutex()
+    @Volatile private var proProductDetails: ProductDetails? = null
+    @Volatile private var isConnecting = false
+    @Volatile private var pendingRestoreAfterConnect = false
 
     private val billingClient: BillingClient = BillingClient.newBuilder(context)
         .setListener(this)
@@ -362,9 +368,14 @@ class BillingManager @Inject constructor(
         }
 
         if (proPurchases.isEmpty()) {
-            // Downgrade expired/cancelled Play subscriptions on client (unless admin pro flag is set)
-            if (secureStorage.isSignedIn && !secureStorage.hasFeatureFlag(SecureStorage.FLAG_PRO)) {
+            // Preserve cached Pro while offline or when the verified expiry is still in the future
+            // (Play cache can transiently return empty offline or during account transitions).
+            val keepCachedPro = secureStorage.hasFeatureFlag(SecureStorage.FLAG_PRO) ||
+                (secureStorage.isPro && (hasFutureProExpiry() || !isOnline()))
+            if (secureStorage.isSignedIn && !keepCachedPro) {
                 secureStorage.saveProStatus(isPro = false, proExpiresAt = null, expectedGeneration = generation)
+            } else if (keepCachedPro) {
+                logger.d(TAG, "queryPurchasesAsync returned empty; preserving cached Pro status")
             }
             if (!silent) {
                 _uiState.update {
@@ -380,7 +391,25 @@ class BillingManager @Inject constructor(
         proPurchases.forEach { processPurchase(it, silent = silent) }
     }
 
-    private suspend fun processPurchase(purchase: Purchase, silent: Boolean) {
+    private fun hasFutureProExpiry(): Boolean {
+        val raw = secureStorage.proExpiresAt ?: return false
+        return try {
+            OffsetDateTime.parse(raw).toInstant().toEpochMilli() > System.currentTimeMillis()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isOnline(): Boolean = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return@runCatching true
+        val net = cm.activeNetwork ?: return@runCatching false
+        val caps = cm.getNetworkCapabilities(net) ?: return@runCatching false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }.getOrDefault(true)
+
+    private suspend fun processPurchase(purchase: Purchase, silent: Boolean) = purchaseMutex.withLock {
         if (purchase.purchaseState == Purchase.PurchaseState.PENDING) {
             _uiState.update {
                 it.copy(
