@@ -18,6 +18,8 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.lorem.strawberry.auth.AuthService
 import com.lorem.strawberry.auth.GoogleSignInManager
+import com.lorem.strawberry.auth.GuestProvisionErrorKind
+import com.lorem.strawberry.auth.GuestProvisionException
 import com.lorem.strawberry.auth.SecureStorage
 import com.lorem.strawberry.auth.SignInScreen
 import com.lorem.strawberry.billing.BillingManager
@@ -34,6 +36,7 @@ import com.lorem.strawberry.settings.DebugLogScreen
 import com.lorem.strawberry.settings.LlmModelId
 import com.lorem.strawberry.settings.SettingsDataStore
 import com.lorem.strawberry.settings.SettingsScreen
+import com.lorem.strawberry.telemetry.ActivationTelemetry
 import com.lorem.strawberry.telemetry.UsageLogger
 import com.lorem.strawberry.ui.theme.StrawberryTheme
 import dagger.hilt.android.AndroidEntryPoint
@@ -75,6 +78,9 @@ class MainActivity : ComponentActivity() {
     lateinit var reviewPromptManager: ReviewPromptManager
 
     @Inject
+    lateinit var activationTelemetry: ActivationTelemetry
+
+    @Inject
     lateinit var chatStore: ChatStore
 
     @Inject
@@ -91,6 +97,17 @@ class MainActivity : ComponentActivity() {
 
     private val listenRequestCounter = MutableStateFlow(0)
     private val sharedPayloadFlow = MutableStateFlow<SharedPayload?>(null)
+    private val isAssistOrShortcutLaunch = MutableStateFlow(false)
+
+    override fun onStart() {
+        super.onStart()
+        reviewPromptManager.onForegroundSessionStart()
+    }
+
+    override fun onStop() {
+        reviewPromptManager.onBackgrounded()
+        super.onStop()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -101,25 +118,32 @@ class MainActivity : ComponentActivity() {
 
         if (savedInstanceState == null) {
             extractSharePayload(intent)?.let { sharedPayloadFlow.value = it }
+            activationTelemetry.trackAppFirstOpenIfNeeded(entryPoint = resolveEntryPoint(intent))
         }
 
+        val launchFromAssistOrShortcut = shouldAutoListen(intent)
+        isAssistOrShortcutLaunch.value = launchFromAssistOrShortcut
         // Only honor auto-start on fresh launch (not activity recreation after rotation)
-        val autoStartListening = savedInstanceState == null && shouldAutoListen(intent)
+        val autoStartListening = savedInstanceState == null && launchFromAssistOrShortcut
 
         setContent {
             StrawberryTheme {
                 val listenTrigger by listenRequestCounter.collectAsState()
                 val sharedPayload by sharedPayloadFlow.collectAsState()
+                val isAssistLaunch by isAssistOrShortcutLaunch.collectAsState()
                 val shouldReview by reviewPromptManager.shouldPromptReview.collectAsState()
                 val convState by orchestrator.state.collectAsState()
                 val appSettings by settingsDataStore.settings.collectAsState(initial = com.lorem.strawberry.settings.AppSettings())
 
                 // Calm review prompt: wait until conversation is smoothly Idle for 2.5s,
-                // never interrupt Car Mode (driving safety) or quick ACTION_ASSIST launches.
-                LaunchedEffect(shouldReview, convState, appSettings.carMode) {
-                    if (shouldReview && convState is ConversationState.Idle && !autoStartListening && !appSettings.carMode) {
+                // never interrupt Car Mode (driving safety) or cold/warm ACTION_ASSIST launches.
+                LaunchedEffect(shouldReview, convState, appSettings.carMode, isAssistLaunch) {
+                    if (shouldReview && convState is ConversationState.Idle && !isAssistLaunch && !appSettings.carMode) {
                         delay(2500)
-                        if (orchestrator.state.value is ConversationState.Idle && !appSettings.carMode) {
+                        if (orchestrator.state.value is ConversationState.Idle &&
+                            !isAssistOrShortcutLaunch.value &&
+                            !appSettings.carMode
+                        ) {
                             reviewPromptManager.launchIfEligible(
                                 activity = this@MainActivity,
                                 isCarMode = appSettings.carMode
@@ -137,6 +161,7 @@ class MainActivity : ComponentActivity() {
                     orchestrator = orchestrator,
                     chatStore = chatStore,
                     memoryRepository = memoryRepository,
+                    activationTelemetry = activationTelemetry,
                     appScope = appScope,
                     autoStartListening = autoStartListening,
                     listenTrigger = listenTrigger,
@@ -152,9 +177,18 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         extractSharePayload(intent)?.let { sharedPayloadFlow.value = it }
-        if (shouldAutoListen(intent)) {
+        val fromAssistOrShortcut = shouldAutoListen(intent)
+        isAssistOrShortcutLaunch.value = fromAssistOrShortcut
+        if (fromAssistOrShortcut) {
             listenRequestCounter.value += 1
         }
+    }
+
+    private fun resolveEntryPoint(intent: Intent?): String = when {
+        intent?.action == Intent.ACTION_ASSIST -> "assist"
+        intent?.getBooleanExtra("AUTO_START_LISTENING", false) == true -> "shortcut"
+        intent?.action == Intent.ACTION_SEND -> "share"
+        else -> "launcher"
     }
 
     @Suppress("DEPRECATION")
@@ -191,6 +225,7 @@ fun MainNavigation(
     orchestrator: ConversationOrchestrator,
     chatStore: ChatStore,
     memoryRepository: MemoryRepository,
+    activationTelemetry: ActivationTelemetry,
     appScope: CoroutineScope,
     autoStartListening: Boolean = false,
     listenTrigger: Int = 0,
@@ -254,16 +289,28 @@ fun MainNavigation(
                         settingsDataStore.updateLlmModel(resp.defaultModel ?: LlmModelId.GUEST_FREE)
                         Log.d(TAG, "Guest Mode ready")
                     }
+                    activationTelemetry.trackGuestProvisionResult(status = "ok")
                 } else {
-                    guestError = "Unable to connect right now — please tap Retry"
+                    guestError = "Strawberry is temporarily busy — please tap Retry."
+                    activationTelemetry.trackGuestProvisionResult(
+                        status = GuestProvisionErrorKind.SERVER_BUSY.telemetryStatus,
+                        errorKind = "empty_key"
+                    )
                 }
                 guestConnecting = false
             },
             onFailure = { e ->
-                Log.w(TAG, "Guest provisioning failed: ${e.message}")
+                val provisionErr = e as? GuestProvisionException
+                val kind = provisionErr?.kind ?: GuestProvisionErrorKind.OFFLINE
+                Log.w(TAG, "Guest provisioning failed (${kind.telemetryStatus}): ${e.message}")
                 if (!secureStorage.isSignedIn) {
-                    guestError = "Unable to connect — check your internet connection"
+                    guestError = provisionErr?.userMessage
+                        ?: "You appear to be offline — check your internet connection."
                 }
+                activationTelemetry.trackGuestProvisionResult(
+                    status = kind.telemetryStatus,
+                    errorKind = provisionErr?.httpStatus?.let { "http_$it" }
+                )
                 guestConnecting = false
             }
         )
@@ -366,6 +413,7 @@ fun MainNavigation(
             PaywallScreen(
                 billingManager = billingManager,
                 isSignedIn = isSignedIn,
+                onPaywallViewed = { activationTelemetry.trackPaywallViewed() },
                 onNavigateBack = { navController.popBackStack() },
                 onNavigateToSignIn = {
                     returnToPaywallAfterSignIn = true
@@ -410,6 +458,10 @@ fun MainNavigation(
                 onNavigateToDebugLog = {
                     engineRegistry.stopPreview()
                     navController.navigate("debuglog")
+                },
+                onOpenDefaultAssistantSetup = {
+                    scope.launch { settingsDataStore.dismissHabitPrompt() }
+                    activationTelemetry.trackShortcutSetupCompleted(entryPoint = "settings")
                 },
                 onDeleteAccount = {
                     engineRegistry.stopPreview()

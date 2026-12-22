@@ -10,6 +10,7 @@ import io.ktor.client.request.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import javax.inject.Inject
@@ -75,6 +76,19 @@ data class GuestAuthResponse(
     val error: String? = null
 )
 
+enum class GuestProvisionErrorKind(val telemetryStatus: String) {
+    RATE_LIMITED("rate_limited"),
+    SERVER_BUSY("server_busy"),
+    OFFLINE("offline")
+}
+
+class GuestProvisionException(
+    val kind: GuestProvisionErrorKind,
+    val httpStatus: Int? = null,
+    val userMessage: String,
+    detail: String = userMessage
+) : Exception(detail)
+
 @Serializable
 data class CartesiaTokenResponse(
     val success: Boolean,
@@ -109,28 +123,89 @@ class AuthService @Inject constructor() {
     }
 
     suspend fun provisionGuest(installId: String): Result<GuestAuthResponse> {
-        return try {
-            val response = client.post("${BuildConfig.AUTH_SERVER_URL}/api/guest") {
-                contentType(ContentType.Application.Json)
-                setBody(GuestAuthRequest(installId = installId))
-            }
+        val maxRetries = 2
+        var lastException: GuestProvisionException? = null
 
-            val guestResponse = runCatching { response.body<GuestAuthResponse>() }.getOrNull()
-            if (!response.status.isSuccess()) {
-                return Result.failure(
-                    Exception(guestResponse?.error ?: "Could not start Guest Mode (${response.status.value})")
+        for (attempt in 0..maxRetries) {
+            try {
+                val response = client.post("${BuildConfig.AUTH_SERVER_URL}/api/guest") {
+                    contentType(ContentType.Application.Json)
+                    setBody(GuestAuthRequest(installId = installId))
+                }
+
+                val statusCode = response.status.value
+                val guestResponse = runCatching { response.body<GuestAuthResponse>() }.getOrNull()
+
+                if (response.status.isSuccess() &&
+                    guestResponse != null &&
+                    guestResponse.success &&
+                    !guestResponse.openRouterKey.isNullOrBlank()
+                ) {
+                    return Result.success(guestResponse)
+                }
+
+                val serverMessage = guestResponse?.error
+                val isProvisioningInProgress = statusCode == 503 ||
+                    (serverMessage?.contains("in progress", ignoreCase = true) == true)
+
+                if (isProvisioningInProgress && attempt < maxRetries) {
+                    val retryAfterSec = response.headers[HttpHeaders.RetryAfter]?.trim()?.toLongOrNull()
+                    val delayMs = if (retryAfterSec != null) {
+                        (retryAfterSec * 1_000L).coerceIn(500L, 3_000L)
+                    } else {
+                        1_000L * (attempt + 1)
+                    }
+                    delay(delayMs)
+                    continue
+                }
+
+                val exception = when {
+                    statusCode == 429 -> GuestProvisionException(
+                        kind = GuestProvisionErrorKind.RATE_LIMITED,
+                        httpStatus = statusCode,
+                        userMessage = "Too many guest requests — sign in with Google or try again shortly.",
+                        detail = serverMessage ?: "Guest rate limited (429)"
+                    )
+                    isProvisioningInProgress -> GuestProvisionException(
+                        kind = GuestProvisionErrorKind.SERVER_BUSY,
+                        httpStatus = statusCode,
+                        userMessage = "Setting up Guest Mode is taking a moment — please tap Retry.",
+                        detail = serverMessage ?: "Guest provisioning busy ($statusCode)"
+                    )
+                    statusCode in 500..599 -> GuestProvisionException(
+                        kind = GuestProvisionErrorKind.SERVER_BUSY,
+                        httpStatus = statusCode,
+                        userMessage = "Strawberry is temporarily busy — please tap Retry.",
+                        detail = serverMessage ?: "Guest server error ($statusCode)"
+                    )
+                    else -> GuestProvisionException(
+                        kind = GuestProvisionErrorKind.SERVER_BUSY,
+                        httpStatus = statusCode,
+                        userMessage = "Unable to start Guest Mode right now — please tap Retry.",
+                        detail = serverMessage ?: "Could not start Guest Mode ($statusCode)"
+                    )
+                }
+                lastException = exception
+                break
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastException = GuestProvisionException(
+                    kind = GuestProvisionErrorKind.OFFLINE,
+                    httpStatus = null,
+                    userMessage = "You appear to be offline — check your internet connection.",
+                    detail = e.message ?: "Network error during guest provisioning"
                 )
+                break
             }
-            if (guestResponse != null && guestResponse.success && !guestResponse.openRouterKey.isNullOrBlank()) {
-                Result.success(guestResponse)
-            } else {
-                Result.failure(Exception(guestResponse?.error ?: "Could not start Guest Mode"))
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(e)
         }
+
+        return Result.failure(
+            lastException ?: GuestProvisionException(
+                kind = GuestProvisionErrorKind.SERVER_BUSY,
+                userMessage = "Unable to start Guest Mode right now — please tap Retry."
+            )
+        )
     }
 
     suspend fun authenticate(googleIdToken: String): Result<AuthResponse> {

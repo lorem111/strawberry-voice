@@ -27,6 +27,7 @@ import com.lorem.strawberry.memory.MemoryRepository
 import com.lorem.strawberry.memory.MemoryStore
 import com.lorem.strawberry.network.ConnectivityObserver
 import com.lorem.strawberry.review.ReviewPromptManager
+import com.lorem.strawberry.telemetry.ActivationTelemetry
 import dagger.Binds
 import dagger.Module
 import dagger.Provides
@@ -105,6 +106,7 @@ object AppModule {
         logger: AppLogger,
         actionExecutor: ActionExecutor,
         reviewPromptManager: ReviewPromptManager,
+        activationTelemetry: ActivationTelemetry,
         audioFocus: AudioFocusController,
         audioCue: AudioCueController,
         connectivityObserver: ConnectivityObserver,
@@ -125,6 +127,7 @@ object AppModule {
         actionExecutor = actionExecutor,
         onTurnCompleted = { reviewPromptManager.recordSuccessfulTurn() },
         onError = { reviewPromptManager.recordSessionError() },
+        onLocalActionCompleted = { action -> activationTelemetry.trackDeviceActionCompleted(action) },
         audioFocus = audioFocus,
         audioCue = audioCue,
         isOnlineProvider = { connectivityObserver.isOnline.value },

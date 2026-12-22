@@ -34,6 +34,7 @@ private val PRO_BENEFITS = listOf(
 fun PaywallScreen(
     billingManager: BillingManager,
     isSignedIn: Boolean,
+    onPaywallViewed: () -> Unit = {},
     onNavigateBack: () -> Unit,
     onNavigateToSignIn: () -> Unit
 ) {
@@ -43,6 +44,7 @@ fun PaywallScreen(
     var selectedPlan by remember { mutableStateOf(BillingManager.BASE_PLAN_YEARLY) }
 
     LaunchedEffect(Unit) {
+        onPaywallViewed()
         billingManager.clearMessages()
         billingManager.initialize()
     }

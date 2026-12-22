@@ -43,8 +43,9 @@
 # Room entities & DAOs
 -keep class com.lorem.strawberry.chat.** { *; }
 
-# Google Play Billing, Play Review, Google Sign-In & SafeParcelable
+# Google Play Billing, Play Review, Play Install Referrer, Google Sign-In & SafeParcelable
 -keep class com.android.billingclient.api.** { *; }
+-keep class com.android.installreferrer.** { *; }
 -keep class com.google.android.play.core.** { *; }
 -keep class com.google.android.gms.auth.api.signin.** { *; }
 -keep class com.google.android.gms.common.api.** { *; }

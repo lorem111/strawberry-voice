@@ -20,6 +20,7 @@ room = "2.6.1"
 coil = "2.6.0"
 playBilling = "8.0.0"
 playReview = "2.0.1"
+installReferrer = "2.2"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -64,6 +65,9 @@ play-billing = { group = "com.android.billingclient", name = "billing-ktx", vers
 
 # Google Play In-App Review
 play-review = { group = "com.google.android.play", name = "review-ktx", version.ref = "playReview" }
+
+# Google Play Install Referrer
+install-referrer = { group = "com.android.installreferrer", name = "installreferrer", version.ref = "installReferrer" }
 
 # Security (Encrypted SharedPreferences)
 security-crypto = { group = "androidx.security", name = "security-crypto", version.ref = "securityCrypto" }

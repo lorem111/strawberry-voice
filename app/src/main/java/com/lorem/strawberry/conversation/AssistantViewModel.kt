@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import com.lorem.strawberry.chat.ImageStore
 import com.lorem.strawberry.core.ChatSummary
 import com.lorem.strawberry.network.ConnectivityObserver
+import com.lorem.strawberry.settings.SettingsDataStore
+import com.lorem.strawberry.telemetry.ActivationTelemetry
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -55,10 +57,15 @@ data class ComposerDraft(
 class AssistantViewModel @Inject constructor(
     private val orchestrator: ConversationOrchestrator,
     private val imageStore: ImageStore,
+    private val settingsDataStore: SettingsDataStore,
+    private val activationTelemetry: ActivationTelemetry,
     connectivityObserver: ConnectivityObserver
 ) : ViewModel() {
 
     val isOnline: StateFlow<Boolean> = connectivityObserver.isOnline
+
+    val showHabitPrompt: StateFlow<Boolean> = settingsDataStore.showHabitPrompt
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     /** Dedicated high-frequency audio level stream isolated from main UI state. */
     val audioLevel: StateFlow<Float> = orchestrator.audioLevel
@@ -116,6 +123,19 @@ class AssistantViewModel @Inject constructor(
     fun clearError() = orchestrator.clearError()
 
     fun clearActionNotice() = orchestrator.clearActionNotice()
+
+    fun trackMicPermissionResult(granted: Boolean) {
+        activationTelemetry.trackMicPermissionResult(granted)
+    }
+
+    fun onHabitPromptDismissed() {
+        viewModelScope.launch { settingsDataStore.dismissHabitPrompt() }
+    }
+
+    fun onHabitPromptSetupTapped() {
+        viewModelScope.launch { settingsDataStore.dismissHabitPrompt() }
+        activationTelemetry.trackShortcutSetupCompleted(entryPoint = "habit_banner")
+    }
 
     /**
      * Submit the current composer message + attachments.

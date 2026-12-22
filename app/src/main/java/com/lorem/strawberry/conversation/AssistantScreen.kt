@@ -89,9 +89,9 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 private val STARTER_PROMPTS = listOf(
-    "Explain quantum computing simply",
-    "Suggest a quick 15-minute dinner",
-    "Set a 5 minute timer for pasta"
+    "Explain something complicated in 20 seconds",
+    "Set a timer for 10 minutes",
+    "Help me plan my afternoon"
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -117,6 +117,7 @@ fun AssistantScreen(
     val activeChatId by viewModel.activeChatId.collectAsState()
     val composerDraft by viewModel.composerDraft.collectAsState()
     val isOnline by viewModel.isOnline.collectAsState()
+    val showHabitPrompt by viewModel.showHabitPrompt.collectAsState()
     val context = LocalContext.current
     val activity = context as? Activity
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -174,6 +175,7 @@ fun AssistantScreen(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasPermission = granted
+        viewModel.trackMicPermissionResult(granted)
         if (granted) {
             if (autoStartListening || listenTrigger > 0 || uiState.messages.isEmpty()) {
                 didInitialAutoListen = true
@@ -383,7 +385,7 @@ fun AssistantScreen(
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 },
-                                maxLines = 1,
+                                maxLines = if (guestError != null) 2 else 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
@@ -583,6 +585,22 @@ fun AssistantScreen(
                     }
                 }
 
+                // One-tap habit prompt card after 2nd completed turn (not in Car Mode, dismissible)
+                AnimatedVisibility(visible = showHabitPrompt && !uiState.isThinking) {
+                    HabitPromptCard(
+                        onSetup = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            viewModel.onHabitPromptSetupTapped()
+                            try {
+                                context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                            } catch (_: Exception) {
+                                runCatching { context.startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                            }
+                        },
+                        onDismiss = { viewModel.onHabitPromptDismissed() }
+                    )
+                }
+
                 // Smart contextual follow-up chips (shown when idle after a reply)
                 AnimatedVisibility(
                     visible = !uiState.isThinking &&
@@ -653,6 +671,69 @@ fun AssistantScreen(
                         viewModel.stopListening()
                     },
                     onRequestPermission = { requestMicPermissionOrOpenSettings() }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HabitPromptCard(
+    onSetup: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "Make Strawberry one tap away",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Set Strawberry as your power-button assistant so you can talk without opening the app.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Button(
+                onClick = onSetup,
+                shape = RoundedCornerShape(999.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                modifier = Modifier.height(34.dp)
+            ) {
+                Text(
+                    text = "Set up",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(28.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Dismiss",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
                 )
             }
         }
@@ -1286,7 +1367,8 @@ fun MessagesList(
                             text = prompt,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
                         )

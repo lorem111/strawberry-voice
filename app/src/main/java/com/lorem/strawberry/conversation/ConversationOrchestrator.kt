@@ -2,6 +2,7 @@ package com.lorem.strawberry.conversation
 
 import com.lorem.strawberry.actions.ActionExecutor
 import com.lorem.strawberry.actions.OfflineActionRouter
+import com.lorem.strawberry.actions.VoiceAction
 import com.lorem.strawberry.actions.VoiceActionParser
 import com.lorem.strawberry.audio.AudioCueController
 import com.lorem.strawberry.audio.NoOpAudioCueController
@@ -69,6 +70,7 @@ class ConversationOrchestrator(
     private val actionExecutor: ActionExecutor? = null,
     private val onTurnCompleted: (() -> Unit)? = null,
     private val onError: (() -> Unit)? = null,
+    private val onLocalActionCompleted: ((VoiceAction) -> Unit)? = null,
     private val audioFocus: AudioFocusController = NoOpAudioFocusController,
     private val audioCue: AudioCueController = NoOpAudioCueController,
     private val isOnlineProvider: () -> Boolean = { true },
@@ -902,6 +904,7 @@ class ConversationOrchestrator(
                             audioCue.playActionDone(settings.value.carMode)
                             val replyText = "$confirmation."
                             persistAssistantMessage(chatId, replyText, replaceLast = false)
+                            onLocalActionCompleted?.invoke(localAction)
                             onTurnCompleted?.invoke()
                             if (speakResponse) {
                                 enqueueSentence(replyText)

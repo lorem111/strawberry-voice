@@ -85,6 +85,7 @@ fun SettingsScreen(
     onUpdateGeminiSearch: (Boolean) -> Unit,
     onUpdateBargeIn: (Boolean) -> Unit,
     onNavigateToDebugLog: () -> Unit,
+    onOpenDefaultAssistantSetup: () -> Unit = {},
     onDeleteAccount: suspend () -> Result<Unit> = { Result.failure(Exception("Unavailable")) },
     onSignOut: () -> Unit
 ) {
@@ -524,6 +525,7 @@ fun SettingsScreen(
                         Icon(Icons.Default.Assistant, contentDescription = null)
                     },
                     modifier = Modifier.clickable {
+                        onOpenDefaultAssistantSetup()
                         try {
                             context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
                         } catch (_: Exception) {

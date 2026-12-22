@@ -81,6 +81,15 @@ class SettingsDataStore @Inject constructor(
         val ACTIVE_DAYS_COUNT = intPreferencesKey("active_days_count")
         val LAST_ACTIVE_DAY_EPOCH = longPreferencesKey("last_active_day_epoch")
         val REVIEW_PROMPT_COUNT = intPreferencesKey("review_prompt_count")
+        val REFERRER_CAPTURED = booleanPreferencesKey("referrer_captured")
+        val UTM_SOURCE = stringPreferencesKey("utm_source")
+        val UTM_MEDIUM = stringPreferencesKey("utm_medium")
+        val UTM_CAMPAIGN = stringPreferencesKey("utm_campaign")
+        val TELEMETRY_INSTALL_ID = stringPreferencesKey("telemetry_install_id")
+        val FIRST_OPEN_SENT = booleanPreferencesKey("telemetry_first_open_sent")
+        val FIRST_TURN_SENT = booleanPreferencesKey("telemetry_first_turn_sent")
+        val LAST_SESSION_RETURNED_DAY_EPOCH = longPreferencesKey("telemetry_last_session_returned_day_epoch")
+        val HABIT_PROMPT_DISMISSED = booleanPreferencesKey("habit_prompt_dismissed")
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data
@@ -213,5 +222,115 @@ class SettingsDataStore @Inject constructor(
         context.dataStore.edit { prefs ->
             prefs[Keys.BARGE_IN] = enabled
         }
+    }
+
+    /** True once the user has completed at least 2 turns, is not in Car Mode, and hasn't dismissed/completed setup. */
+    val showHabitPrompt: Flow<Boolean> = context.dataStore.data
+        .catch { ex ->
+            if (ex is IOException) emit(emptyPreferences()) else throw ex
+        }
+        .map { prefs ->
+            val turns = prefs[Keys.COMPLETED_TURNS] ?: 0
+            val carMode = prefs[Keys.CAR_MODE] ?: false
+            val dismissed = prefs[Keys.HABIT_PROMPT_DISMISSED] ?: false
+            turns >= 2 && !carMode && !dismissed
+        }
+
+    suspend fun dismissHabitPrompt() {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.HABIT_PROMPT_DISMISSED] = true
+        }
+    }
+
+    data class StoredAttribution(
+        val captured: Boolean,
+        val utmSource: String,
+        val utmMedium: String,
+        val utmCampaign: String
+    )
+
+    suspend fun getStoredAttribution(): StoredAttribution {
+        val prefs = context.dataStore.data
+            .catch { ex -> if (ex is IOException) emit(emptyPreferences()) else throw ex }
+            .first()
+        return StoredAttribution(
+            captured = prefs[Keys.REFERRER_CAPTURED] ?: false,
+            utmSource = prefs[Keys.UTM_SOURCE] ?: "organic",
+            utmMedium = prefs[Keys.UTM_MEDIUM] ?: "unknown",
+            utmCampaign = prefs[Keys.UTM_CAMPAIGN] ?: "unknown"
+        )
+    }
+
+    suspend fun saveInstallAttribution(
+        utmSource: String,
+        utmMedium: String,
+        utmCampaign: String
+    ) {
+        context.dataStore.edit { prefs ->
+            if (prefs[Keys.REFERRER_CAPTURED] == true) return@edit
+            prefs[Keys.REFERRER_CAPTURED] = true
+            prefs[Keys.UTM_SOURCE] = utmSource
+            prefs[Keys.UTM_MEDIUM] = utmMedium
+            prefs[Keys.UTM_CAMPAIGN] = utmCampaign
+        }
+    }
+
+    /** Local random UUID stored in DataStore for privacy-safe activation telemetry (reset on reinstall). */
+    suspend fun getOrCreateTelemetryInstallId(): String {
+        var resolved = ""
+        context.dataStore.edit { prefs ->
+            val existing = prefs[Keys.TELEMETRY_INSTALL_ID]
+            if (!existing.isNullOrBlank()) {
+                resolved = existing
+            } else {
+                val created = java.util.UUID.randomUUID().toString()
+                prefs[Keys.TELEMETRY_INSTALL_ID] = created
+                resolved = created
+            }
+        }
+        return resolved
+    }
+
+    suspend fun markFirstOpenSentIfNeeded(): Boolean {
+        var shouldSend = false
+        context.dataStore.edit { prefs ->
+            if (prefs[Keys.FIRST_OPEN_SENT] != true) {
+                prefs[Keys.FIRST_OPEN_SENT] = true
+                shouldSend = true
+            }
+        }
+        return shouldSend
+    }
+
+    suspend fun isFirstOpenSent(): Boolean {
+        val prefs = context.dataStore.data
+            .catch { ex -> if (ex is IOException) emit(emptyPreferences()) else throw ex }
+            .first()
+        return prefs[Keys.FIRST_OPEN_SENT] ?: false
+    }
+
+    suspend fun markFirstTurnSentIfNeeded(): Boolean {
+        var shouldSend = false
+        context.dataStore.edit { prefs ->
+            if (prefs[Keys.FIRST_TURN_SENT] != true) {
+                prefs[Keys.FIRST_TURN_SENT] = true
+                shouldSend = true
+            }
+        }
+        return shouldSend
+    }
+
+    suspend fun markSessionReturnedIfNeeded(
+        todayEpochDay: Long = java.time.LocalDate.now().toEpochDay()
+    ): Boolean {
+        var shouldSend = false
+        context.dataStore.edit { prefs ->
+            val lastDay = prefs[Keys.LAST_SESSION_RETURNED_DAY_EPOCH] ?: Long.MIN_VALUE
+            if (lastDay != todayEpochDay) {
+                prefs[Keys.LAST_SESSION_RETURNED_DAY_EPOCH] = todayEpochDay
+                shouldSend = true
+            }
+        }
+        return shouldSend
     }
 }

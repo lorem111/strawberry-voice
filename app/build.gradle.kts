@@ -28,8 +28,8 @@ android {
         applicationId = "com.lorem.strawberry"
         minSdk = 26
         targetSdk = 36
-        versionCode = 28
-        versionName = "2.0.6"
+        versionCode = 29
+        versionName = "2.0.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -134,6 +134,9 @@ dependencies {
 
     // Google Play In-App Review
     implementation(libs.play.review)
+
+    // Google Play Install Referrer
+    implementation(libs.install.referrer)
 
     // Encrypted SharedPreferences
     implementation(libs.security.crypto)

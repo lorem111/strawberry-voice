@@ -21,6 +21,7 @@ import com.android.billingclient.api.queryPurchasesAsync
 import com.lorem.strawberry.auth.AuthService
 import com.lorem.strawberry.auth.SecureStorage
 import com.lorem.strawberry.core.AppLogger
+import com.lorem.strawberry.telemetry.ActivationTelemetry
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -75,6 +76,7 @@ class BillingManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val secureStorage: SecureStorage,
     private val authService: AuthService,
+    private val activationTelemetry: ActivationTelemetry,
     private val logger: AppLogger,
     private val appScope: CoroutineScope
 ) : PurchasesUpdatedListener {
@@ -284,7 +286,9 @@ class BillingManager @Inject constructor(
         obfuscatedAccountId()?.let { flowBuilder.setObfuscatedAccountId(it) }
 
         val result = billingClient.launchBillingFlow(activity, flowBuilder.build())
-        if (result.responseCode != BillingClient.BillingResponseCode.OK) {
+        if (result.responseCode == BillingClient.BillingResponseCode.OK) {
+            activationTelemetry.trackPurchaseStarted(basePlanId)
+        } else {
             logger.w(TAG, "launchBillingFlow failed (${result.responseCode}): ${result.debugMessage}")
             _uiState.update {
                 it.copy(

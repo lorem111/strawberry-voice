@@ -4,6 +4,7 @@ import android.content.Intent
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.lorem.strawberry.telemetry.ActivationTelemetry
 import com.lorem.strawberry.telemetry.UsageLogger
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -28,7 +29,8 @@ sealed interface SignInUiState {
 @HiltViewModel
 class SignInViewModel @Inject constructor(
     private val authService: AuthService,
-    private val secureStorage: SecureStorage
+    private val secureStorage: SecureStorage,
+    private val activationTelemetry: ActivationTelemetry
 ) : ViewModel() {
 
     companion object {
@@ -101,6 +103,7 @@ class SignInViewModel @Inject constructor(
                         if (secureStorage.saveAuthResponse(response)) {
                             UsageLogger.setUserEmail(response.user?.email)
                             UsageLogger.setSessionToken(secureStorage.sessionToken)
+                            activationTelemetry.trackGoogleSignInCompleted()
                             _uiState.value = SignInUiState.Success
                         } else {
                             _uiState.value = SignInUiState.Error(

@@ -597,6 +597,7 @@ class ConversationOrchestratorTest {
         val llm = FakeLlm(Result.success(LlmReply("should not be called")))
         activeLlm.value = llm
         val executed = mutableListOf<VoiceAction>()
+        val telemetryActions = mutableListOf<VoiceAction>()
         val orchestrator = ConversationOrchestrator(
             scope = backgroundScope,
             speech = speech,
@@ -614,6 +615,7 @@ class ConversationOrchestratorTest {
                     return "Timer set for 5 minutes"
                 }
             },
+            onLocalActionCompleted = { telemetryActions += it },
             isOnlineProvider = { false }
         )
         runCurrent()
@@ -623,6 +625,7 @@ class ConversationOrchestratorTest {
 
         assertEquals(0, llm.calls)
         assertEquals(listOf(VoiceAction.SetTimer(300, "Strawberry timer")), executed)
+        assertEquals(listOf(VoiceAction.SetTimer(300, "Strawberry timer")), telemetryActions)
         assertEquals("Timer set for 5 minutes", orchestrator.lastActionNotice.value)
         assertEquals(listOf("Timer set for 5 minutes."), tts.spoken)
     }
