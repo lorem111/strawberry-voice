@@ -73,6 +73,9 @@ class SpeechRecognizerManager @Inject constructor(
     private var activeAttemptFinishing = false
     private var activeAttemptReadyAtMs = 0L
     private var activeAttemptPeakLevel = 0f
+    private var activeAttemptLastVoiceAtMs = 0L
+    private var noSpeechRunnable: Runnable? = null
+    private var silenceTailRunnable: Runnable? = null
 
     private val _state = MutableStateFlow<SpeechState>(SpeechState.Idle)
     override val state: StateFlow<SpeechState> = _state.asStateFlow()
@@ -103,6 +106,8 @@ class SpeechRecognizerManager @Inject constructor(
 
     companion object {
         private const val STARTUP_WATCHDOG_MS = 3_000L
+        private const val NO_SPEECH_TIMEOUT_MS = 4_500L
+        private const val SILENCE_TAIL_FINISH_MS = 1_300L
         private const val END_OF_SPEECH_WATCHDOG_MS = 3_500L
         private const val FINISH_WATCHDOG_MS = 1_500L
         private const val DESTROY_COOLDOWN_MS = 60L
@@ -124,7 +129,57 @@ class SpeechRecognizerManager @Inject constructor(
     }
 
     private fun cancelSessionCallbacks() {
+        noSpeechRunnable = null
+        silenceTailRunnable = null
         mainHandler.removeCallbacksAndMessages(sessionToken)
+    }
+
+    private fun cancelNoSpeechTimer() {
+        noSpeechRunnable?.let { mainHandler.removeCallbacks(it) }
+        noSpeechRunnable = null
+    }
+
+    private fun armNoSpeechTimer(attemptId: Long) {
+        cancelNoSpeechTimer()
+        val r = Runnable {
+            if (attemptId != activeAttemptId) return@Runnable
+            if (activeAttemptSpeechStarted || activeAttemptLastPartial.isNotBlank()) return@Runnable
+            logger.d(TAG, "No speech detected within ${NO_SPEECH_TIMEOUT_MS}ms (attempt=$attemptId) — ending listen cleanly")
+            activeAttemptId++
+            cancelSessionCallbacks()
+            unmuteBeep()
+            _audioLevel.value = 0f
+            runCatching { speechRecognizer?.cancel() }
+            if (continuousListening && shouldAutoRestart && consecutiveSilentRestarts < maxSilentRestarts) {
+                consecutiveSilentRestarts++
+                val backoffMs = 350L * consecutiveSilentRestarts.coerceAtMost(6)
+                postSessionDelayed(backoffMs) {
+                    if (continuousListening && shouldAutoRestart) {
+                        startAttempt(silent = true, bargeIn = lastWasBargeIn, forceRecreate = false)
+                    }
+                }
+            } else {
+                _state.value = SpeechState.Idle
+            }
+        }
+        noSpeechRunnable = r
+        HandlerCompat.postDelayed(mainHandler, r, sessionToken, NO_SPEECH_TIMEOUT_MS)
+    }
+
+    private fun bumpSilenceTailTimer(attemptId: Long) {
+        silenceTailRunnable?.let { mainHandler.removeCallbacks(it) }
+        silenceTailRunnable = null
+        if (activeAttemptFinishing || activeAttemptLastPartial.isBlank()) return
+        val r = Runnable {
+            if (attemptId != activeAttemptId || activeAttemptFinishing) return@Runnable
+            val quietForMs = SystemClock.elapsedRealtime() - activeAttemptLastVoiceAtMs
+            if (quietForMs >= SILENCE_TAIL_FINISH_MS - 100L && activeAttemptLastPartial.isNotBlank()) {
+                logger.d(TAG, "Silence tail (${quietForMs}ms) after partial — finalizing speech")
+                finishListening()
+            }
+        }
+        silenceTailRunnable = r
+        HandlerCompat.postDelayed(mainHandler, r, sessionToken, SILENCE_TAIL_FINISH_MS)
     }
 
     private fun createAttemptListener(attemptId: Long): RecognitionListener = object : RecognitionListener {
@@ -139,11 +194,17 @@ class SpeechRecognizerManager @Inject constructor(
             }
             cancelSessionCallbacks()
             activeAttemptReadyAtMs = SystemClock.elapsedRealtime()
+            activeAttemptLastVoiceAtMs = activeAttemptReadyAtMs
             logger.d(TAG, "onReadyForSpeech (attempt=$attemptId, locale=${currentLocaleTag ?: "default"})")
             retryCount = 0
             currentLocaleTag?.let { resolvedWorkingLocale = it }
             _state.value = SpeechState.Listening
             _partialResults.value = ""
+
+            // End listening promptly if the user stays silent (instead of waiting 10+ seconds)
+            if (!lastWasBargeIn) {
+                armNoSpeechTimer(attemptId)
+            }
 
             if (didMuteAudio) {
                 mainHandler.postDelayed({ unmuteBeep() }, 100L)
@@ -154,6 +215,8 @@ class SpeechRecognizerManager @Inject constructor(
             if (isStale()) return
             logger.d(TAG, "onBeginningOfSpeech (attempt=$attemptId)")
             activeAttemptSpeechStarted = true
+            activeAttemptLastVoiceAtMs = SystemClock.elapsedRealtime()
+            cancelNoSpeechTimer()
         }
 
         override fun onRmsChanged(rmsdB: Float) {
@@ -161,6 +224,12 @@ class SpeechRecognizerManager @Inject constructor(
             val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
             if (normalized > activeAttemptPeakLevel) {
                 activeAttemptPeakLevel = normalized
+            }
+            if (normalized >= 0.25f) {
+                activeAttemptLastVoiceAtMs = SystemClock.elapsedRealtime()
+                if (activeAttemptLastPartial.isNotBlank()) {
+                    bumpSilenceTailTimer(attemptId)
+                }
             }
             val prev = _audioLevel.value
             val alpha = if (normalized > prev) 0.65f else 0.35f
@@ -353,7 +422,10 @@ class SpeechRecognizerManager @Inject constructor(
             val text = matches?.firstOrNull { !it.isNullOrBlank() }?.trim().orEmpty()
             if (text.isNotEmpty()) {
                 activeAttemptSpeechStarted = true
+                activeAttemptLastVoiceAtMs = SystemClock.elapsedRealtime()
                 activeAttemptLastPartial = text
+                cancelNoSpeechTimer()
+                bumpSilenceTailTimer(attemptId)
                 _partialResults.value = text
             }
         }
@@ -490,8 +562,17 @@ class SpeechRecognizerManager @Inject constructor(
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_400L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_100L)
+            // On Android 14+ (API 34+), enable automatic multi-language detection & switching
+            // so users can speak any supported language naturally without manual locale switching.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
+                putExtra(
+                    RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH,
+                    RecognizerIntent.LANGUAGE_SWITCH_BALANCED
+                )
+            }
             if (!localeTag.isNullOrBlank()) {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
