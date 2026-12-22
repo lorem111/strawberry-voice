@@ -1,88 +1,49 @@
-# Strawberry
+# Strawberry — Hands-Free AI Voice Assistant for Android
 
-A voice assistant Android app with low-latency streaming text-to-speech.
+**Fast, natural AI voice assistant built natively for Android.** Replace Google Assistant with your power button or home swipe, talk eyes-free over Bluetooth in Car Mode, run instant offline on-device actions, and choose from 46 studio HD voices.
 
-Download at: [https://github.com/lorem111/strawberry-voice/releases](https://github.com/lorem111/strawberry-voice/releases)
+- **Website:** [https://strawberry.li](https://strawberry.li)
+- **Download on Google Play:** [Strawberry: AI Voice Assistant](https://play.google.com/store/apps/details?id=com.lorem.strawberry&referrer=utm_source%3Dgithub%26utm_medium%3Dreadme%26utm_campaign%3Drepository)
+- **Preview HD Voices:** [strawberry.li/voices](https://strawberry.li/voices)
+- **Replace Google Assistant Guides (Samsung, Xiaomi, Pixel, OnePlus, Nothing, Motorola):** [strawberry.li/replace-google-assistant](https://strawberry.li/replace-google-assistant)
+- **Strawberry Pro & Christmas 2026 Offer:** [strawberry.li/pro](https://strawberry.li/pro) · [strawberry.li/christmas-2026](https://strawberry.li/christmas-2026)
+- **Community Discord:** [discord.gg/swer96yR8F](https://discord.gg/swer96yR8F)
 
-## Features
+## Key Features
 
-- **Voice Input**: Tap the mic to speak, automatic speech recognition
-- **Text & Images**: Type messages and attach photos (multimodal models)
-- **Chat Threads**: ChatGPT-style drawer with persistent, switchable conversations
-- **AI Chat**: Powered by OpenRouter (supports multiple LLM models)
-- **Streaming TTS**: Ultra-low latency voice responses with Cartesia Sonic
-- **Auto-conversation**: Automatically resumes listening after AI responds
-- **Multiple TTS Options**: Cartesia (streaming), Google Chirp, or local TTS
-- **Google Sign-In**: Secure authentication with per-user API keys
-
-## Setup
-
-### For Users
-
-1. Download the APK from releases
-2. Install and open the app
-3. Sign in with your Google account
-4. Start chatting!
-
-### For Developers
-
-#### 1. Google Cloud Console Setup
-
-1. Go to [Google Cloud Console](https://console.cloud.google.com/)
-2. Create a new project or select existing
-3. Enable the Google Identity Services API
-4. Go to **APIs & Services** > **Credentials**
-5. Create an **OAuth 2.0 Client ID** (Web application type)
-6. Copy the Client ID - this is your `GOOGLE_WEB_CLIENT_ID`
-
-#### 2. Configure Build
-
-Add to `local.properties`:
-
-```properties
-GOOGLE_WEB_CLIENT_ID=your-client-id.apps.googleusercontent.com
-AUTH_SERVER_URL=https://your-auth-server.vercel.app
-```
-
-#### 3. Auth Server Setup
-
-See the `authserver/` directory for the Vercel backend that handles:
-- Google token verification
-- OpenRouter key provisioning
-- User management
-
-#### 4. Build & Install
-
-1. Open the project in Android Studio
-2. Build and install on your device
-3. Sign in with Google to get your API keys automatically
+- **Instant Free Guest Mode:** Start talking right away with zero login or account required.
+- **46 Studio HD Voices:** Natural streaming speech synthesis with live playback speed control (`0.75x`–`1.5x`) and automatic offline voice failover.
+- **Hands-Free Bluetooth Car Mode:** Automatic Bluetooth HFP/SCO audio routing and continuous voice loop built for driving.
+- **Android Default Digital Assistant:** Invoke Strawberry from the power button, home swipe, Home Screen Widget, or Quick Settings tile.
+- **Offline On-Device Actions:** Instant local execution for timers, alarms, opening apps, and placing calls without waiting on the cloud.
+- **Multimodal & Local Privacy:** Share text or photos straight into Strawberry; chat history and personal memory stay stored locally on your Android device.
+- **Pure `#000000` OLED UI:** Clean, dark-first Jetpack Compose interface.
 
 ## Architecture
 
-The app is organized by feature, with the voice loop driven by a small state machine:
+The Android app is built with Kotlin, Jetpack Compose, Hilt, Room, and Ktor, organized around a reactive voice-loop state machine:
 
-- **`core/`** — interfaces everything else implements: `TtsEngine`, `LlmClient`, `SpeechInput`, `ScoController`, plus `AppLogger`/`DebugLog` (in-app log ring buffer for admins)
-- **`conversation/`** — `ConversationOrchestrator` owns the listen → think → speak → listen loop as a sealed `ConversationState` machine; `AssistantViewModel` is a thin UI mapper; `ConversationService` keeps audio alive in the background
-- **`tts/`** — Cartesia (streaming), Google Chirp 3 HD, local Android TTS
-- **`llm/`** — OpenRouter and Gemini (with Google Search grounding)
-- **`audio/`** — SpeechRecognizer wrapper and Bluetooth SCO (car mode)
-- **`chat/`** — Room-backed thread persistence (`ChatStore`) and `ImageStore` (image import + base64 for LLM payloads)
-- **`di/`** — Hilt modules and `EngineRegistry`, which watches settings/API keys and swaps engines at runtime
+- **`core/`** — Core abstractions (`TtsEngine`, `LlmClient`, `SpeechInput`, `ScoController`) and structured logging.
+- **`conversation/`** — `ConversationOrchestrator` drives the listen → think → speak → listen loop as a sealed `ConversationState` machine; `ConversationService` manages foreground audio.
+- **`offline/`** — `OfflineActionRouter` handles instant on-device actions (timers, alarms, calls, app launch).
+- **`audio/`** — Native Android `SpeechRecognizer` wrapper with automatic language detection and Bluetooth SCO audio routing.
+- **`chat/`** — Account-scoped Room database persistence (`ChatStore`) and image attachment pipeline (`ImageStore`).
+- **`review/`** — Retention-aware Google Play In-App Review manager with Car Mode safety guards.
+- **`di/`** — Hilt dependency graph and runtime engine registry.
 
-Adding a new TTS or LLM = implement the `core/` interface, wire it in `EngineRegistry`.
+## Building Locally
 
-Unit tests cover the conversation state machine (`app/src/test/`); CI runs lint + tests on every push.
-
-## Tech Stack
-
-- Kotlin
-- Jetpack Compose
-- Ktor Client (OkHttp engine)
-- Kotlin Coroutines & Flow
-- DataStore for preferences
+1. Clone the repository and open `android/` in Android Studio (JDK 17, Android SDK 36).
+2. Add your local build configuration values in `local.properties` (`GOOGLE_WEB_CLIENT_ID`, `AUTH_SERVER_URL`).
+3. Run unit tests:
+   ```bash
+   ./gradlew testDebugUnitTest
+   ```
+4. Build debug APK:
+   ```bash
+   ./gradlew assembleDebug
+   ```
 
 ## License
 
 MIT License
-
-
