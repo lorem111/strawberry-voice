@@ -640,6 +640,10 @@ fun AssistantScreen(
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         viewModel.startListening()
                     },
+                    onFinishListening = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        viewModel.finishListening()
+                    },
                     onStopListening = {
                         viewModel.stopListening()
                     },
@@ -927,10 +931,12 @@ private fun ComposerPillBar(
     onAttachImage: (Uri) -> Unit,
     onRemoveImage: (String) -> Unit,
     onStartListening: () -> Unit,
+    onFinishListening: () -> Unit,
     onStopListening: () -> Unit,
     onRequestPermission: () -> Unit
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     var showAttachMenu by remember { mutableStateOf(false) }
     var pendingCameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -1151,9 +1157,10 @@ private fun ComposerPillBar(
                     else -> {
                         Surface(
                             onClick = {
+                                focusManager.clearFocus()
                                 when {
                                     !hasPermission -> onRequestPermission()
-                                    isListening -> onStopListening()
+                                    isListening -> onFinishListening()
                                     else -> onStartListening()
                                 }
                             },

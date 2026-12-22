@@ -24,18 +24,33 @@ class AudioFocusManager @Inject constructor(
     private var activeRequest: AudioFocusRequest? = null
     @Volatile
     private var currentLossCallback: (() -> Unit)? = null
+    @Volatile
+    private var pauseOnTransientLoss: Boolean = true
 
     private val listener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                logger.d(TAG, "Audio focus lost ($focusChange) — pausing playback")
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                logger.d(TAG, "Audio focus lost permanently ($focusChange) — stopping active audio")
                 currentLossCallback?.invoke()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                val mode = audioManager.mode
+                val inCallOrRing = mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE
+                if (pauseOnTransientLoss || inCallOrRing) {
+                    logger.d(TAG, "Audio focus lost transiently ($focusChange, inCall=$inCallOrRing) — pausing")
+                    currentLossCallback?.invoke()
+                } else {
+                    logger.d(TAG, "Ignoring non-call transient audio focus loss while listening/barge-in")
+                }
             }
         }
     }
 
-    override fun requestForSpeech(useVoiceCommunication: Boolean, onFocusLost: () -> Unit): Boolean {
+    override fun requestForSpeech(
+        useVoiceCommunication: Boolean,
+        ignoreTransientLoss: Boolean,
+        onFocusLost: () -> Unit
+    ): Boolean {
         return requestInternal(
             gainType = AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
             usage = if (useVoiceCommunication) {
@@ -43,20 +58,30 @@ class AudioFocusManager @Inject constructor(
             } else {
                 AudioAttributes.USAGE_ASSISTANT
             },
+            pauseOnTransient = !ignoreTransientLoss,
             onFocusLost = onFocusLost
         )
     }
 
     override fun requestForListening(onFocusLost: () -> Unit): Boolean {
+        // Pause background music/podcasts (GAIN_TRANSIENT) so they don't bleed into the mic,
+        // while ignoring non-call transient focus loss from the external Google Speech service.
         return requestInternal(
-            gainType = AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE,
+            gainType = AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
             usage = AudioAttributes.USAGE_ASSISTANT,
+            pauseOnTransient = false,
             onFocusLost = onFocusLost
         )
     }
 
-    private fun requestInternal(gainType: Int, usage: Int, onFocusLost: () -> Unit): Boolean {
+    private fun requestInternal(
+        gainType: Int,
+        usage: Int,
+        pauseOnTransient: Boolean,
+        onFocusLost: () -> Unit
+    ): Boolean {
         abandon()
+        pauseOnTransientLoss = pauseOnTransient
         currentLossCallback = onFocusLost
         return try {
             val attrs = AudioAttributes.Builder()

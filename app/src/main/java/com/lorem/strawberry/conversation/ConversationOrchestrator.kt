@@ -291,12 +291,14 @@ class ConversationOrchestrator(
         }
         scope.launch {
             speech.partialResults.collect { partial ->
-                if (partial.isNotBlank() &&
+                val wordCount = partial.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+                if (wordCount >= 2 &&
                     _state.value is ConversationState.Speaking &&
                     settings.value.bargeIn
                 ) {
                     logger.d(TAG, "Barge-in: user speech during TTS, cancelling active turn & playback")
                     cancelActiveTurn(resetToIdle = false)
+                    audioFocus.requestForListening { stopListening() }
                     setState(ConversationState.Listening)
                 }
             }
@@ -321,8 +323,20 @@ class ConversationOrchestrator(
         speech.stopListening()
         if (_state.value is ConversationState.Listening) {
             setState(ConversationState.Idle)
+        } else if (_state.value is ConversationState.Idle) {
+            foreground.setActive(false)
         }
         audioFocus.abandon()
+    }
+
+    /**
+     * Gracefully end speech capture and commit what the user already spoke;
+     * if nothing has been spoken yet, cancels back to Idle.
+     */
+    fun finishListening() {
+        relistenJob?.cancel()
+        relistenJob = null
+        speech.finishListening()
     }
 
     fun stopSpeaking() {
@@ -450,8 +464,8 @@ class ConversationOrchestrator(
         }
 
         _state.value = new
-        // Run the microphone FGS only while actively listening/thinking/speaking
-        foreground.setActive(new !is ConversationState.Idle)
+        // Run the microphone FGS while actively listening/thinking/speaking or pending auto-relisten
+        foreground.setActive(new !is ConversationState.Idle || relistenJob?.isActive == true)
     }
 
     private fun handleSpeechState(speechState: SpeechState) {
@@ -472,6 +486,11 @@ class ConversationOrchestrator(
                 submitQuery(speechState.text, imagePaths = emptyList(), speakResponse = true)
             }
             is SpeechState.Error -> {
+                // Ignore background barge-in recognizer errors while Thinking or Speaking
+                if (_state.value is ConversationState.Speaking || _state.value is ConversationState.Thinking) {
+                    logger.d(TAG, "Ignoring speech error during ${_state.value}: ${speechState.message}")
+                    return
+                }
                 _lastError.value = sanitizeUserError(speechState.message)
                 onError?.invoke()
                 if (_state.value is ConversationState.Listening) {
@@ -521,7 +540,10 @@ class ConversationOrchestrator(
             return false
         }
 
-        audioFocus.requestForSpeech(settings.value.carMode) {
+        audioFocus.requestForSpeech(
+            useVoiceCommunication = settings.value.carMode,
+            ignoreTransientLoss = autoRelisten && settings.value.bargeIn
+        ) {
             // Phone call or nav turn prompt took focus — pause smoothly
             cancelActiveTurn(resetToIdle = true)
         }
@@ -650,9 +672,12 @@ class ConversationOrchestrator(
         audioFocus.abandon()
         if (_state.value !is ConversationState.Speaking) return
 
-        setState(ConversationState.Idle)
-        if (!session.autoRelisten) return
+        if (!session.autoRelisten) {
+            setState(ConversationState.Idle)
+            return
+        }
 
+        // Launch relistenJob BEFORE transitioning to Idle so setState keeps the FGS warm across the gap
         relistenJob?.cancel()
         relistenJob = scope.launch {
             delay(relistenDelayMs)
@@ -664,6 +689,7 @@ class ConversationOrchestrator(
                 startListeningSilent()
             }
         }
+        setState(ConversationState.Idle)
     }
 
     private fun drainCompleteSentences(buffer: StringBuilder, fastFirstClause: Boolean = false): List<String> {
@@ -930,18 +956,14 @@ class ConversationOrchestrator(
     private fun failThinking(message: String, wasVoiceQuery: Boolean) {
         _lastError.value = message
         onError?.invoke()
-        setState(ConversationState.Idle)
 
-        // In Car Mode, speak a brief calm notice via offline Device Voice before relistening
+        // In Car Mode, speak a brief calm notice through the managed speak session so
+        // auto-relisten waits until the error finishes playing instead of hearing itself.
         if (wasVoiceQuery && settings.value.carMode) {
-            fallbackTts.value?.speak(message)
-            relistenJob?.cancel()
-            relistenJob = scope.launch {
-                delay(relistenDelayMs)
-                if (_state.value is ConversationState.Idle) {
-                    startListeningSilent()
-                }
-            }
+            enqueueSentence(message, autoRelisten = true)
+            finishSpeakSession()
+        } else {
+            setState(ConversationState.Idle)
         }
     }
 

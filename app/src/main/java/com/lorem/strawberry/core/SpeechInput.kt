@@ -32,6 +32,12 @@ interface SpeechInput {
 
     fun stopListening()
 
+    /**
+     * Gracefully end speech capture and request final recognition results if the user has
+     * already started speaking; otherwise cancels immediately to Idle.
+     */
+    fun finishListening() = stopListening()
+
     fun resetState()
 
     fun destroy()

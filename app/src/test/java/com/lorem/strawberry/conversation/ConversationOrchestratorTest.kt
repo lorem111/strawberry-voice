@@ -201,7 +201,10 @@ class ConversationOrchestratorTest {
         assertFalse(sco.keepaliveActive)
         assertEquals(1, sco.keepaliveStopCount)
 
-        // Car mode resumes listening so the hands-free conversation survives the error
+        // Car mode speaks the error notice first, then resumes listening after it finishes
+        assertEquals(1, tts.spoken.size)
+        tts.finishSpeaking()
+        runCurrent()
         advanceTimeBy(301)
         runCurrent()
         assertEquals(1, speech.silentStartCalls)

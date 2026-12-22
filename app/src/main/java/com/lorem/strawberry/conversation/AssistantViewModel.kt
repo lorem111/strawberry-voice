@@ -84,6 +84,8 @@ class AssistantViewModel @Inject constructor(
 
     fun stopListening() = orchestrator.stopListening()
 
+    fun finishListening() = orchestrator.finishListening()
+
     fun stopSpeaking() = orchestrator.stopSpeaking()
 
     fun stopGenerating() = orchestrator.stopGenerating()
