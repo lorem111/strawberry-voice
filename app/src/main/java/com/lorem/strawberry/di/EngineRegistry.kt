@@ -79,7 +79,11 @@ class EngineRegistry @Inject constructor(
                 }
                 val hasSearchFlag = secureStorage.isSignedIn &&
                     secureStorage.hasFeatureFlag(SecureStorage.FLAG_GEMINI_SEARCH)
-                val effectiveSearch = if (hasSearchFlag) stored.geminiSearch else false
+                val effectiveSearch = when {
+                    !hasSearchFlag -> false
+                    !stored.webSearchUserOverridden -> true
+                    else -> stored.geminiSearch
+                }
                 stored.copy(
                     openRouterApiKey = secureStorage.openRouterApiKey ?: "",
                     sessionToken = secureStorage.sessionToken ?: "",

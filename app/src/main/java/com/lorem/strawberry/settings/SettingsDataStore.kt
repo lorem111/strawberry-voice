@@ -31,6 +31,30 @@ import javax.inject.Singleton
 const val CURRENT_SETTINGS_VERSION = 1
 private val SETTINGS_VERSION = intPreferencesKey("settings_version")
 
+/**
+ * Pure, unit-testable gating policy for the default-assistant habit prompt.
+ * Shown only to genuinely engaged returning users (6+ turns across 2+ sessions),
+ * never in Car Mode, never after dismissal, and never when already default assistant.
+ */
+object HabitPromptPolicy {
+    const val MIN_COMPLETED_TURNS = 6
+    const val MIN_SESSIONS = 2
+
+    fun shouldShow(
+        completedTurns: Int,
+        sessionsCount: Int,
+        isCarMode: Boolean,
+        isDismissed: Boolean,
+        isDefaultAssistant: Boolean = false
+    ): Boolean {
+        return completedTurns >= MIN_COMPLETED_TURNS &&
+            sessionsCount >= MIN_SESSIONS &&
+            !isCarMode &&
+            !isDismissed &&
+            !isDefaultAssistant
+    }
+}
+
 object SettingsMigration : DataMigration<Preferences> {
     override suspend fun shouldMigrate(currentData: Preferences): Boolean =
         (currentData[SETTINGS_VERSION] ?: 0) < CURRENT_SETTINGS_VERSION
@@ -75,8 +99,11 @@ class SettingsDataStore @Inject constructor(
         val CONTINUOUS_LISTENING = booleanPreferencesKey("continuous_listening")
         val CAR_MODE = booleanPreferencesKey("car_mode")
         val GEMINI_SEARCH = booleanPreferencesKey("gemini_search")
+        val WEB_SEARCH_USER_OVERRIDDEN = booleanPreferencesKey("web_search_user_overridden")
         val BARGE_IN = booleanPreferencesKey("barge_in")
+        val SPEAK_TYPED_REPLIES = booleanPreferencesKey("speak_typed_replies")
         val COMPLETED_TURNS = intPreferencesKey("completed_turns")
+        val HABIT_SESSIONS_COUNT = intPreferencesKey("habit_sessions_count")
         val LAST_REVIEW_PROMPT_MS = longPreferencesKey("last_review_prompt_ms")
         val ACTIVE_DAYS_COUNT = intPreferencesKey("active_days_count")
         val LAST_ACTIVE_DAY_EPOCH = longPreferencesKey("last_active_day_epoch")
@@ -109,7 +136,9 @@ class SettingsDataStore @Inject constructor(
             continuousListening = prefs[Keys.CONTINUOUS_LISTENING] ?: false,
             carMode = prefs[Keys.CAR_MODE] ?: false,
             geminiSearch = prefs[Keys.GEMINI_SEARCH] ?: false,
-            bargeIn = prefs[Keys.BARGE_IN] ?: false
+            webSearchUserOverridden = prefs[Keys.WEB_SEARCH_USER_OVERRIDDEN] ?: false,
+            bargeIn = prefs[Keys.BARGE_IN] ?: false,
+            speakTypedReplies = prefs[Keys.SPEAK_TYPED_REPLIES] ?: false
         )
     }
 
@@ -212,9 +241,35 @@ class SettingsDataStore @Inject constructor(
         }
     }
 
-    suspend fun updateGeminiSearch(enabled: Boolean) {
+    suspend fun updateGeminiSearch(enabled: Boolean, userInitiated: Boolean = true) {
         context.dataStore.edit { prefs ->
             prefs[Keys.GEMINI_SEARCH] = enabled
+            if (userInitiated) {
+                prefs[Keys.WEB_SEARCH_USER_OVERRIDDEN] = true
+            }
+        }
+    }
+
+    /**
+     * Auto-enables Live Web Search when a user gains Pro (`gemini-search` flag) unless
+     * they previously turned it off manually in Settings.
+     */
+    suspend fun enableWebSearchIfNotOverridden(): Boolean {
+        var changed = false
+        context.dataStore.edit { prefs ->
+            val overridden = prefs[Keys.WEB_SEARCH_USER_OVERRIDDEN] ?: false
+            if (!overridden && prefs[Keys.GEMINI_SEARCH] != true) {
+                prefs[Keys.GEMINI_SEARCH] = true
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    suspend fun resetWebSearchForSignOut() {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.GEMINI_SEARCH] = false
+            prefs[Keys.WEB_SEARCH_USER_OVERRIDDEN] = false
         }
     }
 
@@ -224,16 +279,30 @@ class SettingsDataStore @Inject constructor(
         }
     }
 
-    /** True once the user has completed at least 2 turns, is not in Car Mode, and hasn't dismissed/completed setup. */
+    suspend fun updateSpeakTypedReplies(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.SPEAK_TYPED_REPLIES] = enabled
+        }
+    }
+
+    suspend fun recordSessionStart() {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.HABIT_SESSIONS_COUNT] = (prefs[Keys.HABIT_SESSIONS_COUNT] ?: 0) + 1
+        }
+    }
+
+    /** True once the user has completed at least 6 turns across 2+ sessions, is not in Car Mode, and hasn't dismissed setup. */
     val showHabitPrompt: Flow<Boolean> = context.dataStore.data
         .catch { ex ->
             if (ex is IOException) emit(emptyPreferences()) else throw ex
         }
         .map { prefs ->
-            val turns = prefs[Keys.COMPLETED_TURNS] ?: 0
-            val carMode = prefs[Keys.CAR_MODE] ?: false
-            val dismissed = prefs[Keys.HABIT_PROMPT_DISMISSED] ?: false
-            turns >= 2 && !carMode && !dismissed
+            HabitPromptPolicy.shouldShow(
+                completedTurns = prefs[Keys.COMPLETED_TURNS] ?: 0,
+                sessionsCount = prefs[Keys.HABIT_SESSIONS_COUNT] ?: 0,
+                isCarMode = prefs[Keys.CAR_MODE] ?: false,
+                isDismissed = prefs[Keys.HABIT_PROMPT_DISMISSED] ?: false
+            )
         }
 
     suspend fun dismissHabitPrompt() {

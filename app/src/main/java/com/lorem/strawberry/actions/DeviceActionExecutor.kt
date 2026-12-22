@@ -218,7 +218,7 @@ class DeviceActionExecutor @Inject constructor(
             }
         }
     } catch (e: Exception) {
-        logger.w(TAG, "Voice action failed ($action): ${e.message}")
+        logger.w(TAG, "Voice action failed (${action::class.simpleName}): ${e.message}")
         null
     }
 }

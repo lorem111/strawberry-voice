@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.lorem.strawberry.BuildConfig
 import com.lorem.strawberry.auth.SecureStorage
+import com.lorem.strawberry.billing.ProEntitlementCopy
 import com.lorem.strawberry.tts.availableCartesiaVoices
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -66,6 +67,8 @@ fun SettingsScreen(
     secureStorage: SecureStorage,
     isSignedIn: Boolean,
     isPro: Boolean = false,
+    proSource: String? = secureStorage.proSource,
+    proExpiresAt: String? = secureStorage.proExpiresAt,
     showUpgradeBanner: Boolean = false,
     monthlyPriceLabel: String = "",
     memories: List<String> = emptyList(),
@@ -84,6 +87,7 @@ fun SettingsScreen(
     onUpdateCarMode: (Boolean) -> Unit,
     onUpdateGeminiSearch: (Boolean) -> Unit,
     onUpdateBargeIn: (Boolean) -> Unit,
+    onUpdateSpeakTypedReplies: (Boolean) -> Unit = {},
     onNavigateToDebugLog: () -> Unit,
     onOpenDefaultAssistantSetup: () -> Unit = {},
     onDeleteAccount: suspend () -> Result<Unit> = { Result.failure(Exception("Unavailable")) },
@@ -206,13 +210,12 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = if (isPro) {
-                                    "Manage your Google Play subscription"
-                                } else if (monthlyPriceLabel.isNotBlank()) {
-                                    "Higher HD voice limits & faster AI • $monthlyPriceLabel/mo"
-                                } else {
-                                    "Higher HD voice limits & faster flagship AI"
-                                },
+                                text = ProEntitlementCopy.settingsBannerSubtitle(
+                                    isPro = isPro,
+                                    proSource = proSource,
+                                    proExpiresAt = proExpiresAt,
+                                    monthlyPriceLabel = monthlyPriceLabel
+                                ),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -423,8 +426,22 @@ fun SettingsScreen(
                     }
                 )
 
+                GroupDivider()
+                ListItem(
+                    colors = transparentItemColors,
+                    headlineContent = { Text("Read typed replies aloud") },
+                    supportingContent = { Text("Speak answers automatically when you type instead of talking") },
+                    trailingContent = {
+                        Switch(
+                            checked = settings.speakTypedReplies,
+                            onCheckedChange = { onUpdateSpeakTypedReplies(it) }
+                        )
+                    }
+                )
+
                 val hasGeminiSearch = isSignedIn && secureStorage.hasFeatureFlag(SecureStorage.FLAG_GEMINI_SEARCH)
                 if (hasGeminiSearch) {
+                    val effectiveWebSearch = if (!settings.webSearchUserOverridden) true else settings.geminiSearch
                     GroupDivider()
                     ListItem(
                         colors = transparentItemColors,
@@ -432,7 +449,7 @@ fun SettingsScreen(
                         supportingContent = { Text("Search the web for up-to-date answers") },
                         trailingContent = {
                             Switch(
-                                checked = settings.geminiSearch,
+                                checked = effectiveWebSearch,
                                 onCheckedChange = { onUpdateGeminiSearch(it) }
                             )
                         }

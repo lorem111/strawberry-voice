@@ -2,9 +2,11 @@ package com.lorem.strawberry.conversation
 
 import android.Manifest
 import android.app.Activity
+import android.app.role.RoleManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -56,6 +58,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -66,6 +69,8 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -139,13 +144,23 @@ fun AssistantScreen(
         Manifest.permission.RECORD_AUDIO
     ) == PackageManager.PERMISSION_GRANTED
 
-    var hasPermission by remember { mutableStateOf(checkMicPermission()) }
+    fun checkIsDefaultAssistant(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        return runCatching {
+            val roleManager = context.getSystemService(RoleManager::class.java)
+            roleManager?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
+        }.getOrDefault(false)
+    }
 
-    // Re-check mic permission whenever the user returns from Android Settings
+    var hasPermission by remember { mutableStateOf(checkMicPermission()) }
+    var isDefaultAssistant by remember { mutableStateOf(checkIsDefaultAssistant()) }
+
+    // Re-check mic permission and default assistant role whenever the user returns from Android Settings
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasPermission = checkMicPermission()
+                isDefaultAssistant = checkIsDefaultAssistant()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -585,8 +600,16 @@ fun AssistantScreen(
                     }
                 }
 
-                // One-tap habit prompt card after 2nd completed turn (not in Car Mode, dismissible)
-                AnimatedVisibility(visible = showHabitPrompt && !uiState.isThinking) {
+                // Low-profile habit prompt pill for returning users (6+ turns across 2+ sessions,
+                // hidden if already default assistant, on empty chat, or while active)
+                AnimatedVisibility(
+                    visible = showHabitPrompt &&
+                        !isDefaultAssistant &&
+                        uiState.messages.isNotEmpty() &&
+                        !uiState.isThinking &&
+                        !uiState.isListening &&
+                        !uiState.isSpeaking
+                ) {
                     HabitPromptCard(
                         onSetup = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -608,32 +631,53 @@ fun AssistantScreen(
                         !uiState.isSpeaking &&
                         uiState.followUpSuggestions.isNotEmpty()
                 ) {
-                    Row(
+                    val chipScrollState = rememberScrollState()
+                    val fadeBg = MaterialTheme.colorScheme.background
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            .height(IntrinsicSize.Min)
                     ) {
-                        uiState.followUpSuggestions.forEach { chip ->
-                            Surface(
-                                onClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    viewModel.sendMessage(chip)
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainer,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                            ) {
-                                Text(
-                                    text = chip,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                                )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(chipScrollState)
+                                .padding(start = 16.dp, end = 28.dp, top = 4.dp, bottom = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            uiState.followUpSuggestions.forEach { chip ->
+                                Surface(
+                                    onClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        viewModel.sendMessage(chip)
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                ) {
+                                    Text(
+                                        text = chip,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                    )
+                                }
                             }
+                        }
+                        if (chipScrollState.canScrollForward) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .width(32.dp)
+                                    .fillMaxHeight()
+                                    .background(
+                                        Brush.horizontalGradient(
+                                            colors = listOf(Color.Transparent, fadeBg)
+                                        )
+                                    )
+                            )
                         }
                     }
                 }
@@ -684,40 +728,31 @@ private fun HabitPromptCard(
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(999.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .padding(horizontal = 16.dp, vertical = 4.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 8.dp),
+                .padding(start = 14.dp, top = 5.dp, bottom = 5.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                Text(
-                    text = "Make Strawberry one tap away",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = "Set Strawberry as your power-button assistant so you can talk without opening the app.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            Button(
+            Text(
+                text = "Make Strawberry your power-button assistant",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(
                 onClick = onSetup,
-                shape = RoundedCornerShape(999.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                modifier = Modifier.height(34.dp)
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                modifier = Modifier.height(28.dp)
             ) {
                 Text(
                     text = "Set up",
@@ -727,13 +762,13 @@ private fun HabitPromptCard(
             }
             IconButton(
                 onClick = onDismiss,
-                modifier = Modifier.size(28.dp)
+                modifier = Modifier.size(26.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.Close,
                     contentDescription = "Dismiss",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(15.dp)
                 )
             }
         }
@@ -1279,7 +1314,11 @@ private fun ComposerPillBar(
                             },
                             shape = CircleShape,
                             color = if (isListening) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(40.dp)
+                            modifier = Modifier
+                                .size(40.dp)
+                                .semantics {
+                                    contentDescription = if (isListening) "Stop listening" else "Start voice input"
+                                }
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 VoiceButtonBars(

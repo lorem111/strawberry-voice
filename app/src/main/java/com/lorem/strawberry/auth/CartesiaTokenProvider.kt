@@ -100,6 +100,20 @@ class CartesiaTokenProvider @Inject constructor(
                             resp.cartesiaExpiresAt,
                             expectedGeneration = lockedGen
                         )
+                        if (resp.tier != null ||
+                            resp.featureFlags != null ||
+                            resp.proSource != null ||
+                            resp.proExpiresAt != null
+                        ) {
+                            secureStorage.updateEntitlement(
+                                tier = resp.tier,
+                                proSource = resp.proSource,
+                                promoCampaign = resp.promoCampaign,
+                                proExpiresAt = resp.proExpiresAt,
+                                featureFlags = resp.featureFlags,
+                                expectedGeneration = lockedGen
+                            )
+                        }
                         logger.d(TAG, "Refreshed Cartesia token (usage ${resp.usage}/${resp.cap})")
                         resp.cartesiaToken
                     }

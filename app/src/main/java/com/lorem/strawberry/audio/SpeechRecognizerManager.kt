@@ -310,7 +310,7 @@ class SpeechRecognizerManager @Inject constructor(
                 destroyRecognizerLocked()
                 val fallback = activeAttemptLastPartial.trim()
                 if (fallback.isNotEmpty()) {
-                    logger.w(TAG, "onEndOfSpeech watchdog committing partial result: $fallback")
+                    logger.w(TAG, "onEndOfSpeech watchdog committing partial result (chars=${fallback.length})")
                     consecutiveSilentRestarts = 0
                     _partialResults.value = ""
                     _state.value = SpeechState.Result(fallback)
@@ -336,7 +336,7 @@ class SpeechRecognizerManager @Inject constructor(
             val partialSnapshot = activeAttemptLastPartial.trim()
             logger.d(
                 TAG,
-                "onError: $error (attempt=$attemptId, locale=${currentLocaleTag ?: "default"}, retry=$retryCount, partial='${partialSnapshot.take(40)}')"
+                "onError: $error (attempt=$attemptId, locale=${currentLocaleTag ?: "default"}, retry=$retryCount, partialChars=${partialSnapshot.length})"
             )
 
             // Tear down failed recognizer cleanly on errors that leave the service wedged.
@@ -373,7 +373,7 @@ class SpeechRecognizerManager @Inject constructor(
             // 2. User-requested finishListening() resulting in ERROR_CLIENT: commit partial if any
             if (error == SpeechRecognizer.ERROR_CLIENT && activeAttemptFinishing) {
                 if (partialSnapshot.isNotEmpty()) {
-                    logger.d(TAG, "Committing partial result on finishListening client cancel: $partialSnapshot")
+                    logger.d(TAG, "Committing partial result on finishListening client cancel (chars=${partialSnapshot.length})")
                     consecutiveSilentRestarts = 0
                     _partialResults.value = ""
                     _state.value = SpeechState.Result(partialSnapshot)
@@ -418,7 +418,7 @@ class SpeechRecognizerManager @Inject constructor(
             // 4. Silence / no-match: commit captured partial words if any, else idle or continuous restart
             if (isSilence) {
                 if (partialSnapshot.isNotEmpty()) {
-                    logger.d(TAG, "Recovering captured partial speech on silence/no-match ($error): $partialSnapshot")
+                    logger.d(TAG, "Recovering captured partial speech on silence/no-match ($error, chars=${partialSnapshot.length})")
                     consecutiveSilentRestarts = 0
                     _partialResults.value = ""
                     _state.value = SpeechState.Result(partialSnapshot)
@@ -468,7 +468,7 @@ class SpeechRecognizerManager @Inject constructor(
             val bestMatch = matches?.firstOrNull { !it.isNullOrBlank() }?.trim().orEmpty()
             val text = bestMatch.ifBlank { activeAttemptLastPartial.trim() }
             _partialResults.value = ""
-            logger.d(TAG, "onResults (attempt=$attemptId): '$text'")
+            logger.d(TAG, "onResults (attempt=$attemptId, chars=${text.length})")
             _state.value = if (text.isNotEmpty()) {
                 SpeechState.Result(text)
             } else {
@@ -754,7 +754,7 @@ class SpeechRecognizerManager @Inject constructor(
             activeAttemptFinishing = true
             shouldAutoRestart = false
             _audioLevel.value = 0f
-            logger.d(TAG, "finishListening(): requesting final results (partial='${partial.take(40)}', peak=$activeAttemptPeakLevel)")
+            logger.d(TAG, "finishListening(): requesting final results (partialChars=${partial.length}, peak=$activeAttemptPeakLevel)")
             runCatching { recognizer.stopListening() }
 
             cancelSessionCallbacks()
@@ -766,7 +766,7 @@ class SpeechRecognizerManager @Inject constructor(
                 val text = activeAttemptLastPartial.trim()
                 _partialResults.value = ""
                 if (text.isNotEmpty()) {
-                    logger.d(TAG, "finishListening watchdog committing partial: $text")
+                    logger.d(TAG, "finishListening watchdog committing partial (chars=${text.length})")
                     _state.value = SpeechState.Result(text)
                 } else if (_state.value is SpeechState.Listening) {
                     _state.value = SpeechState.Idle

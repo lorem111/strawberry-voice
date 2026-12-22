@@ -26,5 +26,7 @@ data class AppSettings(
     val continuousListening: Boolean = false,  // Auto-restart listening after silence
     val carMode: Boolean = false,              // Use Bluetooth SCO for hands-free audio
     val geminiSearch: Boolean = false,         // Use live web search grounding
-    val bargeIn: Boolean = false               // Talk over the assistant to interrupt it (experimental)
+    val webSearchUserOverridden: Boolean = false, // True once user manually toggles Live Web Search
+    val bargeIn: Boolean = false,              // Talk over the assistant to interrupt it (experimental)
+    val speakTypedReplies: Boolean = false     // Read replies aloud for typed prompts (opt-in)
 )

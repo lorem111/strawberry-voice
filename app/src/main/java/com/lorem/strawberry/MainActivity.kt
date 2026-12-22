@@ -49,9 +49,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 
 private const val TAG = "MainActivity"
+private const val ENTITLEMENT_SYNC_INTERVAL_MS = 15L * 60 * 1000
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
@@ -98,10 +100,45 @@ class MainActivity : ComponentActivity() {
     private val listenRequestCounter = MutableStateFlow(0)
     private val sharedPayloadFlow = MutableStateFlow<SharedPayload?>(null)
     private val isAssistOrShortcutLaunch = MutableStateFlow(false)
+    private val entitlementSyncInFlight = AtomicBoolean(false)
+    @Volatile private var lastEntitlementSyncMs: Long = 0L
 
     override fun onStart() {
         super.onStart()
         reviewPromptManager.onForegroundSessionStart()
+        syncEntitlementIfNeeded()
+    }
+
+    private fun syncEntitlementIfNeeded() {
+        if (!secureStorage.isSignedIn) return
+        val sessionToken = secureStorage.sessionToken?.takeIf { it.isNotBlank() } ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastEntitlementSyncMs < ENTITLEMENT_SYNC_INTERVAL_MS) return
+        if (!entitlementSyncInFlight.compareAndSet(false, true)) return
+
+        val gen = secureStorage.currentAuthGeneration
+        appScope.launch {
+            try {
+                authService.fetchEntitlement(sessionToken).onSuccess { resp ->
+                    lastEntitlementSyncMs = System.currentTimeMillis()
+                    if (resp.tier != null || resp.featureFlags != null || resp.proSource != null) {
+                        val updated = secureStorage.updateEntitlement(
+                            tier = resp.tier,
+                            proSource = resp.proSource,
+                            promoCampaign = resp.promoCampaign,
+                            proExpiresAt = resp.proExpiresAt,
+                            featureFlags = resp.featureFlags,
+                            expectedGeneration = gen
+                        )
+                        if (updated && secureStorage.hasFeatureFlag(SecureStorage.FLAG_GEMINI_SEARCH)) {
+                            settingsDataStore.enableWebSearchIfNotOverridden()
+                        }
+                    }
+                }
+            } finally {
+                entitlementSyncInFlight.set(false)
+            }
+        }
     }
 
     override fun onStop() {
@@ -243,6 +280,8 @@ fun MainNavigation(
     // Reactive auth & subscription snapshot updated whenever SecureStorage changes
     var isSignedIn by remember { mutableStateOf(secureStorage.isSignedIn) }
     var isPro by remember { mutableStateOf(secureStorage.isPro) }
+    var proSource by remember { mutableStateOf(secureStorage.proSource) }
+    var proExpiresAt by remember { mutableStateOf(secureStorage.proExpiresAt) }
     val billingState by billingManager.uiState.collectAsState()
     var returnToPaywallAfterSignIn by rememberSaveable { mutableStateOf(false) }
     var guestConnecting by remember { mutableStateOf(false) }
@@ -252,6 +291,11 @@ fun MainNavigation(
         secureStorage.changes.collect {
             isSignedIn = secureStorage.isSignedIn
             isPro = secureStorage.isPro
+            proSource = secureStorage.proSource
+            proExpiresAt = secureStorage.proExpiresAt
+            if (secureStorage.isSignedIn && secureStorage.hasFeatureFlag(SecureStorage.FLAG_GEMINI_SEARCH)) {
+                settingsDataStore.enableWebSearchIfNotOverridden()
+            }
         }
     }
 
@@ -427,6 +471,8 @@ fun MainNavigation(
                 secureStorage = secureStorage,
                 isSignedIn = isSignedIn,
                 isPro = isPro,
+                proSource = proSource,
+                proExpiresAt = proExpiresAt,
                 showUpgradeBanner = billingState.storeProductsLoaded,
                 monthlyPriceLabel = billingState.monthlyOffer.formattedPrice,
                 onNavigateBack = {
@@ -449,8 +495,9 @@ fun MainNavigation(
                 onStopPreview = { engineRegistry.stopPreview() },
                 onUpdateContinuousListening = { scope.launch { settingsDataStore.updateContinuousListening(it) } },
                 onUpdateCarMode = { scope.launch { settingsDataStore.updateCarMode(it) } },
-                onUpdateGeminiSearch = { scope.launch { settingsDataStore.updateGeminiSearch(it) } },
+                onUpdateGeminiSearch = { scope.launch { settingsDataStore.updateGeminiSearch(it, userInitiated = true) } },
                 onUpdateBargeIn = { scope.launch { settingsDataStore.updateBargeIn(it) } },
+                onUpdateSpeakTypedReplies = { scope.launch { settingsDataStore.updateSpeakTypedReplies(it) } },
                 memories = memories,
                 onAddMemory = { fact -> scope.launch { memoryRepository.addMemory(fact) } },
                 onRemoveMemory = { fact -> scope.launch { memoryRepository.removeMemory(fact) } },
@@ -482,7 +529,7 @@ fun MainNavigation(
                                     UsageLogger.setUserEmail(null)
                                     UsageLogger.setSessionToken(null)
                                     settingsDataStore.updateLlmModel(LlmModelId.GUEST_FREE)
-                                    settingsDataStore.updateGeminiSearch(false)
+                                    settingsDataStore.resetWebSearchForSignOut()
                                 }
                                 appScope.launch { ensureGuestCredentials() }
                                 runCatching {
@@ -507,7 +554,7 @@ fun MainNavigation(
                     appScope.launch {
                         memoryRepository.clearAll()
                         settingsDataStore.updateLlmModel(LlmModelId.GUEST_FREE)
-                        settingsDataStore.updateGeminiSearch(false)
+                        settingsDataStore.resetWebSearchForSignOut()
                         ensureGuestCredentials()
                     }
                     navController.navigate("assistant") {

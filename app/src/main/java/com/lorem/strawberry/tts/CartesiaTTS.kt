@@ -36,6 +36,7 @@ import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
@@ -204,6 +205,13 @@ class CartesiaTTS(
                 null
             }
         }
+
+        val appliedRate = speechRate.coerceIn(0.6f, 1.5f)
+        val voiceAlias = CartesiaVoices.displayName(voiceId) ?: voiceId.take(8)
+        logger.d(
+            TAG,
+            "TTS speak (voice=$voiceAlias, id=${voiceId.take(8)}, rate=${String.format(Locale.US, "%.2f", appliedRate)}, chars=${text.length}, prefetched=${existingPrefetch != null})"
+        )
 
         speakJob = scope.launch {
             try {
@@ -443,7 +451,12 @@ class CartesiaTTS(
                             trackGen = ensureAudioTrack()
                             val latency = System.currentTimeMillis() - startTime
                             _state.value = TtsState.Speaking(latencyMs = latency)
-                            logger.d(TAG, "First audio chunk received in ${latency}ms")
+                            val voiceAlias = CartesiaVoices.displayName(voiceId) ?: voiceId.take(8)
+                            val appliedRate = speechRate.coerceIn(0.6f, 1.5f)
+                            logger.d(
+                                TAG,
+                                "First audio chunk received in ${latency}ms (voice=$voiceAlias, id=${voiceId.take(8)}, rate=${String.format(Locale.US, "%.2f", appliedRate)})"
+                            )
                         }
 
                         val combined = if (carryOver.isNotEmpty()) {

@@ -923,4 +923,81 @@ class ConversationOrchestratorTest {
         runCurrent()
         assertEquals(ConversationState.Idle, orchestrator.state.value)
     }
+
+    @Test
+    fun `speakTypedReplies defaults to false and speaks typed replies without auto-relisten when enabled`() = runTest {
+        assertFalse(AppSettings().speakTypedReplies)
+
+        settings.value = AppSettings(speakTypedReplies = true)
+        activeLlm.value = FakeLlm(Result.success(LlmReply("Spoken typed answer.")))
+        val orchestrator = createOrchestrator()
+
+        orchestrator.sendTextMessage("read this back to me")
+        runCurrent()
+
+        assertEquals(listOf("Spoken typed answer."), tts.spoken)
+        assertEquals(ConversationState.Speaking, orchestrator.state.value)
+
+        tts.finishSpeaking()
+        runCurrent()
+        advanceTimeBy(400)
+        runCurrent()
+
+        assertEquals(ConversationState.Idle, orchestrator.state.value)
+        // Typed reply must not unexpectedly open the mic afterwards
+        assertEquals(0, speech.silentStartCalls)
+    }
+
+    @Test
+    fun `orchestrator logs privacy-safe metadata and never logs raw prompts, memories, or replies`() = runTest {
+        val loggedMessages = mutableListOf<String>()
+        val recordingLogger = object : com.lorem.strawberry.core.AppLogger {
+            override fun d(tag: String, message: String) { loggedMessages += message }
+            override fun i(tag: String, message: String) { loggedMessages += message }
+            override fun w(tag: String, message: String) { loggedMessages += message }
+            override fun e(tag: String, message: String, throwable: Throwable?) { loggedMessages += message }
+        }
+        val secretPrompt = "SUPER_SECRET_SSN_12345"
+        val secretMemory = "PRIVATE_MEDICAL_NOTE_98765"
+        val secretReply = "CONFIDENTIAL_ASSISTANT_ANSWER_54321"
+
+        val memoryRepo = object : com.lorem.strawberry.memory.MemoryRepository {
+            private val flow = MutableStateFlow(listOf(secretMemory))
+            override val memories = flow
+            override suspend fun addMemory(fact: String): Boolean {
+                flow.value = flow.value + fact
+                return true
+            }
+            override suspend fun removeMemory(fact: String) { flow.value = flow.value - fact }
+            override suspend fun clearAll() { flow.value = emptyList() }
+        }
+
+        activeLlm.value = FakeLlm(
+            reply = Result.success(LlmReply(secretReply)),
+            deltas = listOf(secretReply)
+        )
+        val orchestrator = ConversationOrchestrator(
+            scope = backgroundScope,
+            speech = speech,
+            sco = sco,
+            chatStore = chatStore,
+            activeTts = activeTts,
+            activeLlm = activeLlm,
+            settings = settings,
+            foreground = foreground,
+            logger = recordingLogger,
+            systemPrompt = { "test prompt" },
+            memoryRepository = memoryRepo
+        )
+        runCurrent()
+
+        orchestrator.sendTextMessage(secretPrompt)
+        runCurrent()
+
+        assertTrue(loggedMessages.any { it.contains("chars=${secretPrompt.length}") })
+        assertTrue(loggedMessages.any { it.contains("LLM TTFT=") })
+        assertFalse(loggedMessages.any { it.contains(secretPrompt) })
+        assertFalse(loggedMessages.any { it.contains(secretMemory) })
+        assertFalse(loggedMessages.any { it.contains(secretReply) })
+    }
 }

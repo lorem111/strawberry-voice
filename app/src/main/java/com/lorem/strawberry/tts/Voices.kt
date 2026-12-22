@@ -54,8 +54,11 @@ object CartesiaVoices {
     const val DEFAULT = "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4" // Skylar
 
     private val validIds: Set<String> = availableCartesiaVoices.map { it.first }.toSet()
+    private val namesById: Map<String, String> = availableCartesiaVoices.toMap()
 
     fun isValid(id: String?): Boolean = !id.isNullOrBlank() && validIds.contains(id)
 
     fun resolveValid(id: String?): String = if (isValid(id)) id!! else DEFAULT
+
+    fun displayName(id: String?): String? = id?.let { namesById[it] }
 }

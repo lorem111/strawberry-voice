@@ -288,6 +288,7 @@ class OpenRouterApi(
 
         for (attempt in 1..maxAttempts) {
             val startTime = System.currentTimeMillis()
+            val startNanos = System.nanoTime()
             val fullText = StringBuilder()
             var usage: UsageInfo? = null
             var usedModel: String? = null
@@ -295,6 +296,7 @@ class OpenRouterApi(
             var receivedDone = false
             var finishReason: String? = null
             var streamErrorMessage: String? = null
+            var loggedTtft = false
 
             try {
                 client.preparePost(API_URL) {
@@ -324,7 +326,7 @@ class OpenRouterApi(
                         val chunk = try {
                             json.decodeFromString<StreamChunk>(payload)
                         } catch (e: Exception) {
-                            logger.w(TAG, "Unparseable stream chunk: ${payload.take(200)}")
+                            logger.w(TAG, "Unparseable stream chunk (chars=${payload.length})")
                             continue
                         }
                         if (chunk.error != null) {
@@ -338,6 +340,14 @@ class OpenRouterApi(
                         firstChoice?.finishReason?.takeIf { it.isNotBlank() }?.let { finishReason = it }
                         firstChoice?.delta?.content?.let { delta ->
                             if (delta.isNotEmpty()) {
+                                if (!loggedTtft) {
+                                    loggedTtft = true
+                                    val ttftMs = (System.nanoTime() - startNanos) / 1_000_000L
+                                    logger.d(
+                                        TAG,
+                                        "OpenRouter stream TTFT=${ttftMs}ms (model=${usedModel ?: model}, webSearch=$webSearch)"
+                                    )
+                                }
                                 fullText.append(delta)
                                 onDelta(delta)
                             }

@@ -11,6 +11,7 @@ import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import javax.inject.Inject
@@ -39,6 +40,8 @@ data class AuthResponse(
     val googleCloudKey: String? = null,
     val featureFlags: List<String>? = null,
     val tier: String? = null,               // "free" | "pro"
+    @SerialName("proSource") val proSource: String? = null, // "play" | "promo" | "admin"
+    val promoCampaign: String? = null,
     val proExpiresAt: String? = null,       // ISO-8601 expiry when Pro
     val user: AuthUser? = null,
     val error: String? = null
@@ -54,6 +57,8 @@ data class VerifyPurchaseRequest(
 data class VerifyPurchaseResponse(
     val success: Boolean,
     val tier: String = "free",
+    @SerialName("proSource") val proSource: String? = null,
+    val promoCampaign: String? = null,
     val proExpiresAt: String? = null,
     val openRouterKey: String? = null,
     val cartesiaToken: String? = null,
@@ -96,7 +101,23 @@ data class CartesiaTokenResponse(
     val cartesiaExpiresAt: String? = null,
     val usage: Int? = null,
     val cap: Int? = null,
+    val tier: String? = null,
+    @SerialName("proSource") val proSource: String? = null,
+    val promoCampaign: String? = null,
+    val proExpiresAt: String? = null,
+    val featureFlags: List<String>? = null,
     val error: String? = null               // "over_cap" | "blocked" | "no_user" | ...
+)
+
+@Serializable
+data class EntitlementResponse(
+    val success: Boolean = true,
+    val tier: String? = null,               // "free" | "pro"
+    @SerialName("proSource") val proSource: String? = null, // "play" | "promo" | "admin"
+    val promoCampaign: String? = null,
+    val proExpiresAt: String? = null,
+    val featureFlags: List<String>? = null,
+    val error: String? = null
 )
 
 @Serializable
@@ -288,6 +309,29 @@ class AuthService @Inject constructor() {
                 return Result.failure(Exception("Unexpected response verifying purchase"))
             }
             Result.success(body)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchEntitlement(sessionToken: String): Result<EntitlementResponse> {
+        return try {
+            val response = client.get("${BuildConfig.AUTH_SERVER_URL}/api/me") {
+                header(HttpHeaders.Authorization, "Bearer $sessionToken")
+            }
+            val body = runCatching { response.body<EntitlementResponse>() }.getOrNull()
+            if (!response.status.isSuccess()) {
+                return Result.failure(
+                    Exception(body?.error ?: "Could not fetch entitlement (${response.status.value})")
+                )
+            }
+            if (body != null && body.success) {
+                Result.success(body)
+            } else {
+                Result.failure(Exception(body?.error ?: "Could not fetch entitlement"))
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

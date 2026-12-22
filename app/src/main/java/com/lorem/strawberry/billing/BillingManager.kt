@@ -50,6 +50,8 @@ data class BillingUiState(
     val isLoading: Boolean = false,
     val isPurchasing: Boolean = false,
     val isPro: Boolean = false,
+    val proSource: String? = null,
+    val promoCampaign: String? = null,
     val proExpiresAt: String? = null,
     val storeProductsLoaded: Boolean = false,
     val monthlyOffer: SubscriptionPlanOffer = SubscriptionPlanOffer(
@@ -93,6 +95,8 @@ class BillingManager @Inject constructor(
     private val _uiState = MutableStateFlow(
         BillingUiState(
             isPro = secureStorage.isPro,
+            proSource = secureStorage.proSource,
+            promoCampaign = secureStorage.promoCampaign,
             proExpiresAt = secureStorage.proExpiresAt
         )
     )
@@ -119,6 +123,8 @@ class BillingManager @Inject constructor(
                 _uiState.update {
                     it.copy(
                         isPro = secureStorage.isPro,
+                        proSource = secureStorage.proSource,
+                        promoCampaign = secureStorage.promoCampaign,
                         proExpiresAt = secureStorage.proExpiresAt
                     )
                 }
@@ -375,9 +381,11 @@ class BillingManager @Inject constructor(
             // Preserve cached Pro while offline, while a verified server/promo expiry is still in the
             // future, or when an explicit admin indefinite Pro flag has no expiry timestamp.
             val hasIndefiniteAdminPro = secureStorage.proExpiresAt == null &&
-                secureStorage.hasFeatureFlag(SecureStorage.FLAG_PRO)
+                (secureStorage.hasFeatureFlag(SecureStorage.FLAG_PRO) ||
+                    secureStorage.proSource == SecureStorage.PRO_SOURCE_ADMIN)
+            val isPromoPro = secureStorage.proSource == SecureStorage.PRO_SOURCE_PROMO
             val keepCachedPro = hasIndefiniteAdminPro ||
-                (secureStorage.isPro && (hasFutureProExpiry() || !isOnline()))
+                (secureStorage.isPro && (isPromoPro || hasFutureProExpiry() || !isOnline()))
             if (secureStorage.isSignedIn && !keepCachedPro) {
                 secureStorage.saveProStatus(isPro = false, proExpiresAt = null, expectedGeneration = generation)
             } else if (keepCachedPro) {
@@ -467,6 +475,8 @@ class BillingManager @Inject constructor(
                     secureStorage.saveProStatus(
                         isPro = true,
                         proExpiresAt = resp.proExpiresAt,
+                        proSource = resp.proSource ?: SecureStorage.PRO_SOURCE_PLAY,
+                        promoCampaign = resp.promoCampaign,
                         openRouterKey = resp.openRouterKey,
                         cartesiaToken = resp.cartesiaToken,
                         cartesiaExpiresAt = resp.cartesiaExpiresAt,
@@ -478,6 +488,8 @@ class BillingManager @Inject constructor(
                         it.copy(
                             isPurchasing = false,
                             isPro = secureStorage.isPro,
+                            proSource = secureStorage.proSource,
+                            promoCampaign = secureStorage.promoCampaign,
                             proExpiresAt = resp.proExpiresAt,
                             error = null,
                             statusMessage = if (silent) null else "Welcome to Strawberry Pro!"

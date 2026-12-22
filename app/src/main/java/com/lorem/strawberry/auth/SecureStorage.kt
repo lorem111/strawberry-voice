@@ -23,50 +23,16 @@ import javax.inject.Singleton
  * keystore material is invalidated (e.g. after device transfer or OS upgrade).
  */
 @Singleton
-class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
-
-    private val securePrefs: SharedPreferences = createOrRecoverPrefs(context)
+class SecureStorage internal constructor(
+    private val securePrefs: SharedPreferences
+) {
+    @Inject
+    constructor(@ApplicationContext context: Context) : this(createOrRecoverPrefs(context))
 
     /** Monotonically increasing counter incremented on every sign-in / sign-out transition. */
     private val authGeneration = AtomicLong(0L)
     val currentAuthGeneration: Long
         get() = authGeneration.get()
-
-    private fun createEncryptedPrefs(context: Context): SharedPreferences {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        return EncryptedSharedPreferences.create(
-            context,
-            PREFS_FILE_NAME,
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
-    }
-
-    private fun createOrRecoverPrefs(context: Context): SharedPreferences {
-        return try {
-            createEncryptedPrefs(context)
-        } catch (firstError: Throwable) {
-            Log.w(TAG, "EncryptedSharedPreferences corrupted or keystore invalidated; resetting cleanly", firstError)
-            runCatching { context.deleteSharedPreferences(PREFS_FILE_NAME) }
-            runCatching {
-                val ks = KeyStore.getInstance("AndroidKeyStore")
-                ks.load(null)
-                if (ks.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
-                    ks.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
-                }
-            }
-            try {
-                createEncryptedPrefs(context)
-            } catch (secondError: Throwable) {
-                // Absolute last-resort fallback so a broken vendor keystore never causes an infinite crash loop
-                Log.e(TAG, "Android Keystore unavailable; falling back to private SharedPreferences", secondError)
-                context.getSharedPreferences("${PREFS_FILE_NAME}_fallback", Context.MODE_PRIVATE)
-            }
-        }
-    }
 
     companion object {
         private const val TAG = "SecureStorage"
@@ -87,11 +53,54 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
         private const val KEY_INSTALL_ID = "install_id"
         private const val KEY_IS_PRO = "is_pro"
         private const val KEY_PRO_EXPIRES_AT = "pro_expires_at"
+        private const val KEY_PRO_SOURCE = "pro_source"
+        private const val KEY_PROMO_CAMPAIGN = "promo_campaign"
 
         // Feature flag constants
         const val FLAG_GEMINI_SEARCH = "gemini-search"
         const val FLAG_CAR_MODE = "car-mode"
         const val FLAG_PRO = "pro"
+
+        // Pro entitlement source constants
+        const val PRO_SOURCE_PLAY = "play"
+        const val PRO_SOURCE_PROMO = "promo"
+        const val PRO_SOURCE_ADMIN = "admin"
+
+        private fun createEncryptedPrefs(context: Context): SharedPreferences {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            return EncryptedSharedPreferences.create(
+                context,
+                PREFS_FILE_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        }
+
+        private fun createOrRecoverPrefs(context: Context): SharedPreferences {
+            return try {
+                createEncryptedPrefs(context)
+            } catch (firstError: Throwable) {
+                Log.w(TAG, "EncryptedSharedPreferences corrupted or keystore invalidated; resetting cleanly", firstError)
+                runCatching { context.deleteSharedPreferences(PREFS_FILE_NAME) }
+                runCatching {
+                    val ks = KeyStore.getInstance("AndroidKeyStore")
+                    ks.load(null)
+                    if (ks.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
+                        ks.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+                    }
+                }
+                try {
+                    createEncryptedPrefs(context)
+                } catch (secondError: Throwable) {
+                    // Absolute last-resort fallback so a broken vendor keystore never causes an infinite crash loop
+                    Log.e(TAG, "Android Keystore unavailable; falling back to private SharedPreferences", secondError)
+                    context.getSharedPreferences("${PREFS_FILE_NAME}_fallback", Context.MODE_PRIVATE)
+                }
+            }
+        }
     }
 
     /**
@@ -190,6 +199,16 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
         get() = securePrefs.getString(KEY_PRO_EXPIRES_AT, null)
         set(value) = securePrefs.edit().putString(KEY_PRO_EXPIRES_AT, value).apply()
 
+    /** Source of Pro entitlement: "play", "promo", "admin", or null. */
+    var proSource: String?
+        get() = securePrefs.getString(KEY_PRO_SOURCE, null)
+        set(value) = securePrefs.edit().putString(KEY_PRO_SOURCE, value).apply()
+
+    /** Optional campaign identifier for promo Pro grants (e.g. "founding-2026"). */
+    var promoCampaign: String?
+        get() = securePrefs.getString(KEY_PROMO_CAMPAIGN, null)
+        set(value) = securePrefs.edit().putString(KEY_PROMO_CAMPAIGN, value).apply()
+
     var sessionExpiresAt: String?
         get() = securePrefs.getString(KEY_SESSION_EXPIRES_AT, null)
         set(value) = securePrefs.edit().putString(KEY_SESSION_EXPIRES_AT, value).apply()
@@ -205,10 +224,65 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
         return System.currentTimeMillis() >= expMs - bufferMs
     }
 
+    /**
+     * Atomically updates Pro entitlement fields from server responses (/api/me or /api/cartesia-token).
+     * Guarded by [expectedGeneration] so stale in-flight requests never overwrite a newer session.
+     */
+    @Synchronized
+    fun updateEntitlement(
+        tier: String?,
+        proSource: String?,
+        promoCampaign: String?,
+        proExpiresAt: String?,
+        featureFlags: List<String>?,
+        expectedGeneration: Long? = null
+    ): Boolean {
+        if (expectedGeneration != null && authGeneration.get() != expectedGeneration) return false
+        if (!isSignedIn) return false
+        val normalizedTier = tier?.trim()?.lowercase()
+        val isProNow = when {
+            normalizedTier == "pro" -> true
+            normalizedTier == "free" -> false
+            featureFlags != null -> featureFlags.contains(FLAG_PRO)
+            else -> securePrefs.getBoolean(KEY_IS_PRO, false) || hasFeatureFlag(FLAG_PRO)
+        }
+        val normalizedSource = proSource?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val normalizedCampaign = promoCampaign?.trim()?.takeIf { it.isNotEmpty() }
+
+        val editor = securePrefs.edit()
+            .putBoolean(KEY_IS_PRO, isProNow)
+
+        if (isProNow) {
+            editor.putString(KEY_PRO_EXPIRES_AT, proExpiresAt)
+            if (normalizedSource != null) {
+                editor.putString(KEY_PRO_SOURCE, normalizedSource)
+            }
+            if (normalizedCampaign != null) {
+                editor.putString(KEY_PROMO_CAMPAIGN, normalizedCampaign)
+            } else if (normalizedSource != null && normalizedSource != PRO_SOURCE_PROMO) {
+                editor.remove(KEY_PROMO_CAMPAIGN)
+            }
+        } else {
+            editor.remove(KEY_PRO_EXPIRES_AT)
+            editor.remove(KEY_PRO_SOURCE)
+            editor.remove(KEY_PROMO_CAMPAIGN)
+        }
+
+        if (featureFlags != null) {
+            editor.putStringSet(KEY_FEATURE_FLAGS, featureFlags.toSet())
+        } else if (!isProNow) {
+            editor.putStringSet(KEY_FEATURE_FLAGS, featureFlagsSnapshotWithoutPro())
+        }
+        editor.apply()
+        return true
+    }
+
     @Synchronized
     fun saveProStatus(
         isPro: Boolean,
         proExpiresAt: String? = null,
+        proSource: String? = null,
+        promoCampaign: String? = null,
         openRouterKey: String? = null,
         cartesiaToken: String? = null,
         cartesiaExpiresAt: String? = null,
@@ -216,9 +290,24 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
         expectedGeneration: Long? = null
     ) {
         if (expectedGeneration != null && authGeneration.get() != expectedGeneration) return
+        val normalizedSource = proSource?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val normalizedCampaign = promoCampaign?.trim()?.takeIf { it.isNotEmpty() }
         val editor = securePrefs.edit()
             .putBoolean(KEY_IS_PRO, isPro)
-            .putString(KEY_PRO_EXPIRES_AT, proExpiresAt)
+            .putString(KEY_PRO_EXPIRES_AT, if (isPro) proExpiresAt else null)
+        if (isPro) {
+            if (normalizedSource != null) {
+                editor.putString(KEY_PRO_SOURCE, normalizedSource)
+            }
+            if (normalizedCampaign != null) {
+                editor.putString(KEY_PROMO_CAMPAIGN, normalizedCampaign)
+            } else if (normalizedSource != null && normalizedSource != PRO_SOURCE_PROMO) {
+                editor.remove(KEY_PROMO_CAMPAIGN)
+            }
+        } else {
+            editor.remove(KEY_PRO_SOURCE)
+            editor.remove(KEY_PROMO_CAMPAIGN)
+        }
         if (!openRouterKey.isNullOrBlank()) {
             editor.putString(KEY_OPENROUTER_API_KEY, openRouterKey)
         }
@@ -280,6 +369,9 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
             return false
         }
         authGeneration.incrementAndGet()
+        val isProNow = response.tier == "pro" || (response.featureFlags?.contains(FLAG_PRO) == true)
+        val normalizedSource = response.proSource?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val normalizedCampaign = response.promoCampaign?.trim()?.takeIf { it.isNotEmpty() }
         val editor = securePrefs.edit()
             .putString(KEY_OPENROUTER_API_KEY, apiKey)
             .putString(KEY_CARTESIA_TOKEN, response.cartesiaToken)
@@ -288,11 +380,10 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
             .putStringSet(KEY_FEATURE_FLAGS, response.featureFlags?.toSet() ?: emptySet())
             .putBoolean(KEY_IS_GUEST, false)
             .putBoolean(KEY_IS_SIGNED_IN, true)
-            .putBoolean(
-                KEY_IS_PRO,
-                response.tier == "pro" || (response.featureFlags?.contains(FLAG_PRO) == true)
-            )
-            .putString(KEY_PRO_EXPIRES_AT, response.proExpiresAt)
+            .putBoolean(KEY_IS_PRO, isProNow)
+            .putString(KEY_PRO_EXPIRES_AT, if (isProNow) response.proExpiresAt else null)
+            .putString(KEY_PRO_SOURCE, if (isProNow) normalizedSource else null)
+            .putString(KEY_PROMO_CAMPAIGN, if (isProNow) normalizedCampaign else null)
 
         val previousEmail = securePrefs.getString(KEY_USER_EMAIL, null)?.trim()?.lowercase()
         val newEmail = response.user?.email?.trim()?.lowercase()

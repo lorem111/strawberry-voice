@@ -20,13 +20,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.lorem.strawberry.auth.SecureStorage
 import com.lorem.strawberry.settings.OledPillTopBar
 
 private val PRO_BENEFITS = listOf(
     "Higher monthly HD streaming voice allowance",
     "Faster, smarter flagship AI responses",
     "Priority access to new voice features",
-    "Generous monthly usage (thousands of turns)"
+    "Generous monthly HD voice & AI allowance"
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -43,8 +44,17 @@ fun PaywallScreen(
     val activity = context as? Activity
     var selectedPlan by remember { mutableStateOf(BillingManager.BASE_PLAN_YEARLY) }
 
+    val isPromoPro = state.isPro && state.proSource == SecureStorage.PRO_SOURCE_PROMO
+    val isAdminPro = state.isPro && state.proSource == SecureStorage.PRO_SOURCE_ADMIN
+    val isPlayManagedPro = ProEntitlementCopy.isPlayManagedPro(state.isPro, state.proSource)
+    val formattedExpiry = remember(state.proExpiresAt) {
+        ProEntitlementCopy.formatExpiryDate(state.proExpiresAt)
+    }
+
     LaunchedEffect(Unit) {
-        onPaywallViewed()
+        if (!state.isPro) {
+            onPaywallViewed()
+        }
         billingManager.clearMessages()
         billingManager.initialize()
     }
@@ -132,21 +142,68 @@ fun PaywallScreen(
             Spacer(modifier = Modifier.height(24.dp))
 
             if (state.isPro) {
-                Button(
-                    onClick = {
-                        try {
-                            context.startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse(BillingManager.MANAGE_SUBSCRIPTION_URL))
+                if (isPromoPro || isAdminPro) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(18.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    isAdminPro -> "Pro unlocked on this account"
+                                    formattedExpiry != null -> "Founding Pro · Active until $formattedExpiry"
+                                    else -> "Promo Pro Active"
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center
                             )
-                        } catch (_: Exception) {
+                            Text(
+                                text = "No automatic charge — your card is never billed",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
                         }
-                    },
-                    shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(54.dp)
-                ) {
-                    Text("Manage Subscription in Google Play", fontWeight = FontWeight.SemiBold)
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    OutlinedButton(
+                        onClick = onNavigateBack,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                    ) {
+                        Text("Back to Settings", fontWeight = FontWeight.SemiBold)
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            try {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(BillingManager.MANAGE_SUBSCRIPTION_URL))
+                                )
+                            } catch (_: Exception) {
+                            }
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(54.dp)
+                    ) {
+                        Text("Manage Subscription in Google Play", fontWeight = FontWeight.SemiBold)
+                    }
                 }
             } else {
                 val hasYearly = !state.yearlyOffer.offerToken.isNullOrBlank()
@@ -257,22 +314,26 @@ fun PaywallScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            if (!state.isPro || isPlayManagedPro) {
+                Spacer(modifier = Modifier.height(12.dp))
 
-            TextButton(
-                onClick = { billingManager.restorePurchases() },
-                enabled = !state.isPurchasing
-            ) {
-                Text("Restore Purchases")
+                TextButton(
+                    onClick = { billingManager.restorePurchases() },
+                    enabled = !state.isPurchasing
+                ) {
+                    Text("Restore Purchases")
+                }
+
+                Text(
+                    text = "Subscriptions auto-renew via Google Play. Cancel anytime in Google Play Store settings.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 16.dp)
+                )
+            } else {
+                Spacer(modifier = Modifier.height(16.dp))
             }
-
-            Text(
-                text = "Subscriptions auto-renew via Google Play. Cancel anytime in Google Play Store settings.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(top = 4.dp, bottom = 16.dp)
-            )
         }
     }
 }

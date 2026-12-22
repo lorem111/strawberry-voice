@@ -159,6 +159,9 @@ class ReviewPromptManager @Inject constructor(
             _shouldPromptReview.value = false
         }
         appScope.launch {
+            if (startedFreshSession) {
+                settingsDataStore.recordSessionStart()
+            }
             val stats = settingsDataStore.getReviewStats()
             if (stats.distinctActiveDays >= ReviewEligibilityPolicy.RETURNING_MIN_DAYS) {
                 activationTelemetry.trackSessionReturnedIfNeeded()

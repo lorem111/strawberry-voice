@@ -373,7 +373,12 @@ class ConversationOrchestrator(
         if (trimmed.isEmpty() && imagePaths.isEmpty()) return
         cancelActiveTurn(resetToIdle = false)
         speech.stopListening()
-        submitQuery(trimmed, imagePaths, speakResponse = false)
+        submitQuery(
+            text = trimmed,
+            imagePaths = imagePaths,
+            speakResponse = settings.value.speakTypedReplies,
+            autoRelisten = false
+        )
     }
 
     fun newChat() {
@@ -831,9 +836,10 @@ class ConversationOrchestrator(
         text: String,
         imagePaths: List<String>,
         speakResponse: Boolean,
-        appendUserTurn: Boolean = true
+        appendUserTurn: Boolean = true,
+        autoRelisten: Boolean = speakResponse
     ) {
-        logger.d(TAG, "User query (speak=$speakResponse, images=${imagePaths.size}): $text")
+        logger.d(TAG, "User query (speak=$speakResponse, images=${imagePaths.size}, chars=${text.length})")
 
         cancelActiveTurn(resetToIdle = false)
         val gen = ++turnGeneration
@@ -883,8 +889,8 @@ class ConversationOrchestrator(
                     audioCue.playActionDone(settings.value.carMode)
                     persistAssistantMessage(chatId, replyText, replaceLast = false)
                     if (speakResponse) {
-                        enqueueSentence(replyText)
-                        finishSpeakSession()
+                        enqueueSentence(replyText, autoRelisten = autoRelisten)
+                        finishSpeakSession(suppressAutoRelisten = !autoRelisten)
                     } else {
                         setState(ConversationState.Idle)
                     }
@@ -897,7 +903,7 @@ class ConversationOrchestrator(
                     if (localAction != null) {
                         val confirmation = actionExecutor.execute(localAction)
                         if (confirmation != null) {
-                            logger.d(TAG, "Executed offline fast-path action: $confirmation")
+                            logger.d(TAG, "Executed offline fast-path action (${localAction::class.simpleName})")
                             if (!persistUserMessage(chatId, text, emptyList(), speakResponse)) return@launch
                             conversationHistory.add(ChatTurn(role = "user", text = text))
                             _lastActionNotice.value = confirmation
@@ -907,8 +913,8 @@ class ConversationOrchestrator(
                             onLocalActionCompleted?.invoke(localAction)
                             onTurnCompleted?.invoke()
                             if (speakResponse) {
-                                enqueueSentence(replyText)
-                                finishSpeakSession()
+                                enqueueSentence(replyText, autoRelisten = autoRelisten)
+                                finishSpeakSession(suppressAutoRelisten = !autoRelisten)
                             } else {
                                 setState(ConversationState.Idle)
                             }
@@ -951,9 +957,16 @@ class ConversationOrchestrator(
                 val streamed = StringBuilder()
                 val pendingSentence = StringBuilder()
                 var sentFirstChunk = false
+                val llmStartNanos = System.nanoTime()
+                var loggedTtft = false
 
                 val result = llm.chat(requestHistory, buildEffectiveSystemPrompt()) { delta ->
                     if (gen != turnGeneration) return@chat
+                    if (!loggedTtft && delta.isNotEmpty()) {
+                        loggedTtft = true
+                        val ttftMs = (System.nanoTime() - llmStartNanos) / 1_000_000L
+                        logger.d(TAG, "LLM TTFT=${ttftMs}ms (speak=$speakResponse)")
+                    }
                     streamed.append(delta)
                     _streamingText.value = VoiceActionParser.stripForStreaming(
                         MemoryStore.stripForStreaming(streamed.toString())
@@ -963,7 +976,7 @@ class ConversationOrchestrator(
                         val chunks = drainCompleteSentences(pendingSentence, fastFirstClause = !sentFirstChunk)
                         if (chunks.isNotEmpty()) {
                             sentFirstChunk = true
-                            chunks.forEach { enqueueSentence(it) }
+                            chunks.forEach { enqueueSentence(it, autoRelisten = autoRelisten) }
                         }
                     }
                 }
@@ -1028,7 +1041,7 @@ class ConversationOrchestrator(
                         )
 
                         if (reply.sources.isNotEmpty()) {
-                            logger.d(TAG, "Reply sources: ${reply.sources.map { it.title }}")
+                            logger.d(TAG, "Reply sources count=${reply.sources.size}")
                         }
 
                         _followUpSuggestions.value = buildFollowUpSuggestions(text, displayText)
@@ -1038,17 +1051,17 @@ class ConversationOrchestrator(
                             val hadSpokenSomething = speakSession != null
                             if (streamed.isEmpty()) {
                                 val buffer = StringBuilder(displayText)
-                                drainCompleteSentences(buffer).forEach { enqueueSentence(it) }
-                                enqueueSentence(buffer.toString().trim())
+                                drainCompleteSentences(buffer).forEach { enqueueSentence(it, autoRelisten = autoRelisten) }
+                                enqueueSentence(buffer.toString().trim(), autoRelisten = autoRelisten)
                             } else {
                                 val tail = pendingSentence.toString().trim()
                                 if (tail.isNotBlank()) {
-                                    enqueueSentence(tail)
+                                    enqueueSentence(tail, autoRelisten = autoRelisten)
                                 } else if (!hadSpokenSomething) {
-                                    enqueueSentence(displayText)
+                                    enqueueSentence(displayText, autoRelisten = autoRelisten)
                                 }
                             }
-                            finishSpeakSession()
+                            finishSpeakSession(suppressAutoRelisten = !autoRelisten)
                         } else {
                             setState(ConversationState.Idle)
                         }
