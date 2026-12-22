@@ -1,6 +1,9 @@
 package com.lorem.strawberry.auth
 
+import android.content.Context
 import com.lorem.strawberry.core.AppLogger
+import com.lorem.strawberry.telemetry.UsageLogger
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
@@ -23,6 +26,7 @@ import javax.inject.Singleton
  */
 @Singleton
 class CartesiaTokenProvider @Inject constructor(
+    @ApplicationContext private val context: Context,
     private val secureStorage: SecureStorage,
     private val authService: AuthService,
     private val logger: AppLogger
@@ -77,37 +81,83 @@ class CartesiaTokenProvider @Inject constructor(
                 return@withLock null
             }
 
-            authService.refreshCartesiaToken(session).fold(
-                onSuccess = { resp ->
-                    when {
-                        resp.success && resp.cartesiaToken != null && isParseableExpiry(resp.cartesiaExpiresAt) -> {
-                            secureStorage.setCartesiaCredentials(
-                                resp.cartesiaToken,
-                                resp.cartesiaExpiresAt,
-                                expectedGeneration = lockedGen
-                            )
-                            logger.d(TAG, "Refreshed Cartesia token (usage ${resp.usage}/${resp.cap})")
-                            resp.cartesiaToken
-                        }
-                        resp.error == "over_cap" || resp.error == "blocked" -> {
-                            logger.w(TAG, "Cartesia refused: ${resp.error} (usage ${resp.usage}/${resp.cap})")
-                            blockedGeneration = lockedGen
-                            blockedUntilMs = System.currentTimeMillis() + REFUSAL_COOLDOWN_MS
-                            secureStorage.setCartesiaCredentials(null, null, expectedGeneration = lockedGen)
-                            null
-                        }
-                        else -> {
-                            logger.w(TAG, "Cartesia refresh not granted: ${resp.error}")
+            fetchOrRenewSession(session, lockedGen, invalidToken)
+        }
+    }
+
+    private suspend fun fetchOrRenewSession(
+        session: String,
+        lockedGen: Long,
+        invalidToken: String?,
+        allowSessionRenew: Boolean = true
+    ): String? {
+        return authService.refreshCartesiaToken(session).fold(
+            onSuccess = { resp ->
+                when {
+                    resp.success && resp.cartesiaToken != null && isParseableExpiry(resp.cartesiaExpiresAt) -> {
+                        secureStorage.setCartesiaCredentials(
+                            resp.cartesiaToken,
+                            resp.cartesiaExpiresAt,
+                            expectedGeneration = lockedGen
+                        )
+                        logger.d(TAG, "Refreshed Cartesia token (usage ${resp.usage}/${resp.cap})")
+                        resp.cartesiaToken
+                    }
+                    resp.error == "over_cap" || resp.error == "blocked" -> {
+                        logger.w(TAG, "Cartesia refused: ${resp.error} (usage ${resp.usage}/${resp.cap})")
+                        blockedGeneration = lockedGen
+                        blockedUntilMs = System.currentTimeMillis() + REFUSAL_COOLDOWN_MS
+                        secureStorage.setCartesiaCredentials(null, null, expectedGeneration = lockedGen)
+                        null
+                    }
+                    allowSessionRenew && isSessionExpiredError(resp.error) -> {
+                        logger.w(TAG, "Session expired during Cartesia refresh — attempting silent re-auth")
+                        val renewedToken = trySilentSessionRenewal()
+                        if (renewedToken != null) {
+                            // saveAuthResponse may already include a fresh Cartesia token
+                            tokenValidFor(EXPIRY_BUFFER_MS)?.takeIf { it != invalidToken }
+                                ?: fetchOrRenewSession(
+                                    renewedToken,
+                                    secureStorage.currentAuthGeneration,
+                                    invalidToken,
+                                    allowSessionRenew = false
+                                )
+                        } else {
                             null
                         }
                     }
-                },
-                onFailure = { ex ->
-                    logger.e(TAG, "Cartesia refresh failed", ex)
-                    if (invalidToken == null) tokenValidFor(0) else null
+                    else -> {
+                        logger.w(TAG, "Cartesia refresh not granted: ${resp.error}")
+                        null
+                    }
                 }
-            )
+            },
+            onFailure = { ex ->
+                logger.e(TAG, "Cartesia refresh failed", ex)
+                if (invalidToken == null) tokenValidFor(0) else null
+            }
+        )
+    }
+
+    private fun isSessionExpiredError(error: String?): Boolean {
+        if (error.isNullOrBlank()) return false
+        val e = error.lowercase()
+        return e.contains("session") || e.contains("expired") || e.contains("unauthorized")
+    }
+
+    private suspend fun trySilentSessionRenewal(): String? {
+        val expectedEmail = secureStorage.userEmail?.trim()?.lowercase() ?: return null
+        val idToken = GoogleSignInManager(context).silentSignIn().getOrNull() ?: return null
+        val authResp = authService.authenticate(idToken).getOrNull() ?: return null
+        val respEmail = authResp.user?.email?.trim()?.lowercase()
+        if (respEmail != null && respEmail != expectedEmail) {
+            logger.w(TAG, "Silent renewal returned a different account; aborting")
+            return null
         }
+        if (!secureStorage.saveAuthResponse(authResp)) return null
+        UsageLogger.setUserEmail(authResp.user?.email)
+        UsageLogger.setSessionToken(secureStorage.sessionToken)
+        return secureStorage.sessionToken
     }
 
     private fun isParseableExpiry(expiresAt: String?): Boolean {

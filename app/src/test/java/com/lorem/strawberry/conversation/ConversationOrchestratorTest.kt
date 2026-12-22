@@ -232,9 +232,56 @@ class ConversationOrchestratorTest {
 
         speech.emitResult("hello")
         runCurrent()
+        // Wait past the 10s guest-provisioning grace window
+        advanceTimeBy(10_001)
+        runCurrent()
 
         assertEquals(ConversationState.Idle, orchestrator.state.value)
         assertTrue(orchestrator.lastError.value!!.contains("Connecting to Strawberry"))
+    }
+
+    @Test
+    fun `first guest query waits for delayed llm provisioning and succeeds once`() = runTest {
+        activeLlm.value = null
+        val orchestrator = createOrchestrator()
+
+        orchestrator.sendTextMessage("what is 2 plus 2?")
+        runCurrent()
+        assertEquals(ConversationState.Thinking, orchestrator.state.value)
+
+        // Credentials finish provisioning 500ms later
+        advanceTimeBy(500)
+        val readyLlm = FakeLlm(Result.success(LlmReply("4.")))
+        activeLlm.value = readyLlm
+        runCurrent()
+
+        assertEquals(ConversationState.Idle, orchestrator.state.value)
+        assertNull(orchestrator.lastError.value)
+        assertEquals(2, orchestrator.messages.value.size)
+        assertEquals("4.", orchestrator.messages.value[1].content)
+    }
+
+    @Test
+    fun `stopSpeaking stops barge-in mic and ignores late speech results`() = runTest {
+        settings.value = AppSettings(bargeIn = true)
+        activeLlm.value = FakeLlm(Result.success(LlmReply("a very long reply.")))
+        val orchestrator = createOrchestrator()
+
+        speech.emitResult("hi")
+        runCurrent()
+        assertEquals(ConversationState.Speaking, orchestrator.state.value)
+
+        orchestrator.stopSpeaking()
+        runCurrent()
+        assertEquals(ConversationState.Idle, orchestrator.state.value)
+        assertFalse(foreground.serviceRunning)
+
+        // A late SpeechState.Result from the cancelled recognizer must be ignored
+        val beforeCount = orchestrator.messages.value.size
+        speech.emitResult("ghost utterance")
+        runCurrent()
+        assertEquals(beforeCount, orchestrator.messages.value.size)
+        assertEquals(ConversationState.Idle, orchestrator.state.value)
     }
 
     @Test

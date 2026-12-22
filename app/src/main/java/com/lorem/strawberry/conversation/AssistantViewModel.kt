@@ -110,12 +110,15 @@ class AssistantViewModel @Inject constructor(
         inFlightImageImports++
         viewModelScope.launch {
             try {
-                imageStore.importImage(uri)?.let { path ->
+                val imported = imageStore.importImage(uri)
+                if (imported != null) {
                     if (_pendingImagePaths.value.size < 4) {
-                        _pendingImagePaths.value = _pendingImagePaths.value + path
+                        _pendingImagePaths.value = _pendingImagePaths.value + imported
                     } else {
-                        runCatching { java.io.File(path).delete() }
+                        runCatching { java.io.File(imported).delete() }
                     }
+                } else {
+                    orchestrator.showTransientError("Couldn't attach this image — please try another.")
                 }
             } finally {
                 inFlightImageImports = (inFlightImageImports - 1).coerceAtLeast(0)

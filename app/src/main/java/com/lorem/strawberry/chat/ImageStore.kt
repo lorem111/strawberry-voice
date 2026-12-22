@@ -45,11 +45,17 @@ class ImageStore @Inject constructor(
      */
     suspend fun importImage(uri: Uri): String? = withContext(Dispatchers.IO) {
         try {
-            // First pass: bounds only, to pick a sample size without loading full pixels
+            // First pass: bounds only, to pick a sample size without loading full pixels.
+            // Note: decodeStream intentionally returns null when inJustDecodeBounds=true.
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(uri)?.use {
+            val boundsStream = context.contentResolver.openInputStream(uri) ?: return@withContext null
+            boundsStream.use {
                 BitmapFactory.decodeStream(it, null, bounds)
-            } ?: return@withContext null
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                logger.w(TAG, "Image bounds decode failed for $uri (${bounds.outWidth}x${bounds.outHeight})")
+                return@withContext null
+            }
 
             var sample = 1
             while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= MAX_DIMENSION) {

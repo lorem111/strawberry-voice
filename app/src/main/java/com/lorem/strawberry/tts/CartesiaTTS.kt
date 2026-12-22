@@ -148,10 +148,26 @@ class CartesiaTTS(
         endSessionJob?.cancel()
         val myGen = trackGeneration.get()
         endSessionJob = scope.launch {
-            drainPlaybackHead(maxWaitMs = 2500L, expectedGeneration = myGen)
+            drainAndReleaseSession(myGen)
+        }
+    }
+
+    override suspend fun endSessionAndAwaitPlayback() {
+        sessionMode = false
+        clearPrefetch()
+        endSessionJob?.cancel()
+        endSessionJob = null
+        val myGen = trackGeneration.get()
+        drainAndReleaseSession(myGen)
+    }
+
+    private suspend fun drainAndReleaseSession(expectedGeneration: Long) {
+        try {
+            drainPlaybackHead(maxWaitMs = 2500L, expectedGeneration = expectedGeneration)
+        } finally {
             var released = false
             synchronized(trackLock) {
-                if (trackGeneration.get() == myGen) {
+                if (trackGeneration.get() == expectedGeneration) {
                     releaseTrackLocked()
                     released = true
                 }

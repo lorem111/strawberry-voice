@@ -76,6 +76,7 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
         private const val KEY_CARTESIA_TOKEN = "cartesia_token"
         private const val KEY_CARTESIA_EXPIRES_AT = "cartesia_expires_at"
         private const val KEY_SESSION_TOKEN = "session_token"
+        private const val KEY_SESSION_EXPIRES_AT = "session_expires_at"
         private const val KEY_GOOGLE_CLOUD_API_KEY = "google_cloud_api_key"
         private const val KEY_FEATURE_FLAGS = "feature_flags"
         private const val KEY_USER_EMAIL = "user_email"
@@ -174,17 +175,34 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
     var isPro: Boolean
         get() {
             if (!isSignedIn) return false
-            if (hasFeatureFlag(FLAG_PRO)) return true
-            if (!securePrefs.getBoolean(KEY_IS_PRO, false)) return false
             val expMs = parseIsoToEpochMs(proExpiresAt)
-            // If an expiry timestamp exists and is in the past, treat Pro as lapsed
-            return expMs == null || expMs > System.currentTimeMillis()
+            if (expMs != null) {
+                // Expiry timestamp is authoritative whenever present — expired Pro must never linger
+                return expMs > System.currentTimeMillis() &&
+                    (securePrefs.getBoolean(KEY_IS_PRO, false) || hasFeatureFlag(FLAG_PRO))
+            }
+            return securePrefs.getBoolean(KEY_IS_PRO, false) || hasFeatureFlag(FLAG_PRO)
         }
         set(value) = securePrefs.edit().putBoolean(KEY_IS_PRO, value).apply()
 
     var proExpiresAt: String?
         get() = securePrefs.getString(KEY_PRO_EXPIRES_AT, null)
         set(value) = securePrefs.edit().putString(KEY_PRO_EXPIRES_AT, value).apply()
+
+    var sessionExpiresAt: String?
+        get() = securePrefs.getString(KEY_SESSION_EXPIRES_AT, null)
+        set(value) = securePrefs.edit().putString(KEY_SESSION_EXPIRES_AT, value).apply()
+
+    /**
+     * True when the signed-in session token is missing, has no recorded expiry (legacy install),
+     * or is within [bufferMs] (default 3 days) of expiring.
+     */
+    fun isSessionExpiringSoon(bufferMs: Long = 3L * 24 * 60 * 60 * 1000): Boolean {
+        if (!isSignedIn) return false
+        if (sessionToken.isNullOrBlank()) return true
+        val expMs = parseIsoToEpochMs(sessionExpiresAt) ?: return true
+        return System.currentTimeMillis() >= expMs - bufferMs
+    }
 
     fun saveProStatus(
         isPro: Boolean,
@@ -208,8 +226,16 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
         }
         if (featureFlags != null) {
             editor.putStringSet(KEY_FEATURE_FLAGS, featureFlags.toSet())
+        } else if (!isPro) {
+            // Strip derived Pro flags on downgrade so stale flags never override expiry
+            val stripped = featureFlagsSnapshotWithoutPro()
+            editor.putStringSet(KEY_FEATURE_FLAGS, stripped)
         }
         editor.apply()
+    }
+
+    private fun featureFlagsSnapshotWithoutPro(): Set<String> {
+        return featureFlags.filterNot { it == FLAG_PRO || it == FLAG_GEMINI_SEARCH }.toSet()
     }
 
     /** Stable random UUID for this app install, used only to provision a free Guest Mode key. */
@@ -270,8 +296,10 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
         val newSessionToken = response.sessionToken?.takeIf { it.isNotBlank() }
         if (newSessionToken != null) {
             editor.putString(KEY_SESSION_TOKEN, newSessionToken)
+            editor.putString(KEY_SESSION_EXPIRES_AT, response.sessionExpiresAt)
         } else if (switchingAccount) {
             editor.remove(KEY_SESSION_TOKEN)
+            editor.remove(KEY_SESSION_EXPIRES_AT)
         }
         response.user?.let { user ->
             editor.putString(KEY_USER_EMAIL, user.email)

@@ -34,6 +34,7 @@ data class AuthResponse(
     val cartesiaToken: String? = null,      // short-lived (<=1h) Cartesia access token
     val cartesiaExpiresAt: String? = null,  // ISO-8601 expiry of the token above
     val sessionToken: String? = null,       // opaque token for refresh + usage logging
+    val sessionExpiresAt: String? = null,   // ISO-8601 expiry of the session token above
     val googleCloudKey: String? = null,
     val featureFlags: List<String>? = null,
     val tier: String? = null,               // "free" | "pro"
@@ -172,7 +173,18 @@ class AuthService @Inject constructor() {
                 // trips Vercel's body parser if the handler ever reads req.body.
                 setBody("{}")
             }
-            Result.success(response.body())
+            val parsed = runCatching { response.body<CartesiaTokenResponse>() }.getOrNull()
+            if (parsed != null) {
+                Result.success(
+                    if (response.status.value == 401 && parsed.error.isNullOrBlank()) {
+                        parsed.copy(success = false, error = "session_expired")
+                    } else parsed
+                )
+            } else if (response.status.value == 401) {
+                Result.success(CartesiaTokenResponse(success = false, error = "session_expired"))
+            } else {
+                Result.failure(Exception("Unexpected Cartesia token response (${response.status.value})"))
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

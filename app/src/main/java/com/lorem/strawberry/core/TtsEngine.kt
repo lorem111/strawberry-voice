@@ -44,6 +44,14 @@ interface TtsEngine {
     /** Optional hint that a multi-sentence reply has finished draining. */
     fun endSession() {}
 
+    /**
+     * End the multi-sentence session and suspend until buffered audio has finished playing
+     * (cancellable on barge-in / stop). Default delegates to [endSession].
+     */
+    suspend fun endSessionAndAwaitPlayback() {
+        endSession()
+    }
+
     fun stop()
 
     /** Release all resources. The engine must not be used afterwards. */

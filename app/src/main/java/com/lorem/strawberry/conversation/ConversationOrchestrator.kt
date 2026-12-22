@@ -36,6 +36,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
@@ -266,6 +268,7 @@ class ConversationOrchestrator(
     private var turnGeneration: Long = 0L
     private var relistenJob: Job? = null
     private var selectChatJob: Job? = null
+    private var speechExplicitlyStopped: Boolean = false
 
     private inner class SpeakSession(
         var tts: TtsEngine,
@@ -309,6 +312,7 @@ class ConversationOrchestrator(
 
     fun startListening() {
         logger.d(TAG, "startListening() called, state=${_state.value}")
+        speechExplicitlyStopped = false
         cancelActiveTurn(resetToIdle = false)
         _followUpSuggestions.value = emptyList()
         audioFocus.requestForListening { stopListening() }
@@ -318,6 +322,7 @@ class ConversationOrchestrator(
     }
 
     fun stopListening() {
+        speechExplicitlyStopped = true
         relistenJob?.cancel()
         relistenJob = null
         speech.stopListening()
@@ -340,7 +345,15 @@ class ConversationOrchestrator(
     }
 
     fun stopSpeaking() {
+        speechExplicitlyStopped = true
         cancelActiveTurn(resetToIdle = true)
+        speech.stopListening()
+        audioFocus.abandon()
+        foreground.setActive(false)
+    }
+
+    fun showTransientError(message: String) {
+        _lastError.value = message
     }
 
     fun stopGenerating() {
@@ -482,6 +495,11 @@ class ConversationOrchestrator(
                 setState(ConversationState.Listening)
             }
             is SpeechState.Result -> {
+                // Reject late results that arrive after the user explicitly stopped listening/speaking
+                if (speechExplicitlyStopped) {
+                    logger.d(TAG, "Ignoring late speech result after explicit stop")
+                    return
+                }
                 cancelActiveTurn(resetToIdle = false)
                 submitQuery(speechState.text, imagePaths = emptyList(), speakResponse = true)
             }
@@ -524,6 +542,7 @@ class ConversationOrchestrator(
     }
 
     private fun startListeningSilent() {
+        speechExplicitlyStopped = false
         cancelSpeakSession()
         audioFocus.requestForListening { stopListening() }
         speech.resetState()
@@ -554,6 +573,7 @@ class ConversationOrchestrator(
         setState(ConversationState.Speaking)
 
         if (autoRelisten && settings.value.bargeIn) {
+            speechExplicitlyStopped = false
             speech.resetState()
             speech.startListeningForBargeIn()
         } else {
@@ -577,7 +597,7 @@ class ConversationOrchestrator(
                 if (!ok) break
                 pendingNext = bufferedNext ?: if (iter.hasNext()) iter.next() else null
             }
-            session.tts.endSession()
+            session.tts.endSessionAndAwaitPlayback()
             onSpeakSessionComplete(session)
         }
         return true
@@ -821,7 +841,13 @@ class ConversationOrchestrator(
                     return@launch
                 }
 
+                // Wait briefly if Guest Mode credentials are still finishing initial provisioning
+                // so the very first query after cold install succeeds seamlessly.
                 val llm = activeLlm.value
+                    ?: withTimeoutOrNull(10_000L) {
+                        activeLlm.filterNotNull().first()
+                    }
+                if (gen != turnGeneration) return@launch
                 if (llm == null) {
                     failThinking("Connecting to Strawberry — please try again in a moment.", speakResponse)
                     return@launch

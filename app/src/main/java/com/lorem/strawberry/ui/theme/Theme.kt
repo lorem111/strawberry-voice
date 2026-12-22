@@ -1,10 +1,8 @@
 package com.lorem.strawberry.ui.theme
 
 import android.app.Activity
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
@@ -54,47 +52,22 @@ private val DarkColorScheme = darkColorScheme(
     onErrorContainer = Color(0xFFFFDAD6)
 )
 
-private val LightColorScheme = lightColorScheme(
-    primary = StrawberryRed,
-    onPrimary = Color.White,
-    primaryContainer = StrawberryPink,
-    onPrimaryContainer = StrawberryDark,
-    secondary = StrawberryCoral,
-    onSecondary = Color.White,
-    secondaryContainer = Color(0xFFF2F2F5),
-    onSecondaryContainer = Color(0xFF1C1C20),
-    tertiary = Color(0xFF2E7D32),
-    background = Color(0xFFFFFFFF),
-    onBackground = Color(0xFF111114),
-    surface = Color(0xFFFFFFFF),
-    onSurface = Color(0xFF111114),
-    surfaceVariant = Color(0xFFF3F3F6),
-    onSurfaceVariant = Color(0xFF5F5F69),
-    surfaceContainer = Color(0xFFF5F5F8),
-    surfaceContainerHigh = Color(0xFFEBEBF0),
-    outlineVariant = Color(0xFFE0E0E6),
-    error = Color(0xFFBA1A1A)
-)
-
 @Composable
 fun StrawberryTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
-
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {
-            val window = (view.context as Activity).window
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
             val controller = WindowCompat.getInsetsController(window, view)
-            controller.isAppearanceLightStatusBars = !darkTheme
-            controller.isAppearanceLightNavigationBars = !darkTheme
+            controller.isAppearanceLightStatusBars = false
+            controller.isAppearanceLightNavigationBars = false
         }
     }
 
     MaterialTheme(
-        colorScheme = colorScheme,
+        colorScheme = DarkColorScheme,
         content = content
     )
 }

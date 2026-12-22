@@ -78,13 +78,17 @@ object UsageLogger {
                 )
 
                 val session = sessionToken ?: return@launch
-                client.post("${BuildConfig.AUTH_SERVER_URL}/api/log-usage") {
+                val response = client.post("${BuildConfig.AUTH_SERVER_URL}/api/log-usage") {
                     contentType(ContentType.Application.Json)
                     header(HttpHeaders.Authorization, "Bearer $session")
                     setBody(request)
                 }
 
-                Log.d(TAG, "Logged LLM usage: $model, ${inputTokens}in/${outputTokens}out tokens")
+                if (response.status.isSuccess()) {
+                    Log.d(TAG, "Logged LLM usage: $model, ${inputTokens}in/${outputTokens}out tokens")
+                } else {
+                    Log.w(TAG, "LLM usage log rejected: HTTP ${response.status.value}")
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to log LLM usage: ${e.message}")
             }
@@ -109,13 +113,17 @@ object UsageLogger {
                 )
 
                 val session = sessionToken ?: return@launch
-                client.post("${BuildConfig.AUTH_SERVER_URL}/api/log-usage") {
+                val response = client.post("${BuildConfig.AUTH_SERVER_URL}/api/log-usage") {
                     contentType(ContentType.Application.Json)
                     header(HttpHeaders.Authorization, "Bearer $session")
                     setBody(request)
                 }
 
-                Log.d(TAG, "Logged TTS usage: $engine, ${textLength} chars")
+                if (response.status.isSuccess()) {
+                    Log.d(TAG, "Logged TTS usage: $engine, ${textLength} chars")
+                } else {
+                    Log.w(TAG, "TTS usage log rejected: HTTP ${response.status.value}")
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to log TTS usage: ${e.message}")
             }

@@ -368,14 +368,16 @@ class BillingManager @Inject constructor(
         }
 
         if (proPurchases.isEmpty()) {
-            // Preserve cached Pro while offline or when the verified expiry is still in the future
-            // (Play cache can transiently return empty offline or during account transitions).
-            val keepCachedPro = secureStorage.hasFeatureFlag(SecureStorage.FLAG_PRO) ||
+            // Preserve cached Pro while offline, while a verified server/promo expiry is still in the
+            // future, or when an explicit admin indefinite Pro flag has no expiry timestamp.
+            val hasIndefiniteAdminPro = secureStorage.proExpiresAt == null &&
+                secureStorage.hasFeatureFlag(SecureStorage.FLAG_PRO)
+            val keepCachedPro = hasIndefiniteAdminPro ||
                 (secureStorage.isPro && (hasFutureProExpiry() || !isOnline()))
             if (secureStorage.isSignedIn && !keepCachedPro) {
                 secureStorage.saveProStatus(isPro = false, proExpiresAt = null, expectedGeneration = generation)
             } else if (keepCachedPro) {
-                logger.d(TAG, "queryPurchasesAsync returned empty; preserving cached Pro status")
+                logger.d(TAG, "queryPurchasesAsync returned empty; preserving valid Pro entitlement")
             }
             if (!silent) {
                 _uiState.update {
@@ -479,13 +481,18 @@ class BillingManager @Inject constructor(
                     }
                 } else {
                     logger.w(TAG, "Server purchase verification returned non-pro: ${resp.error}")
-                    if (!secureStorage.hasFeatureFlag(SecureStorage.FLAG_PRO)) {
-                        secureStorage.saveProStatus(isPro = false, proExpiresAt = null, expectedGeneration = generation)
-                    }
+                    // Authoritative non-pro response replaces the entitlement snapshot & flags
+                    secureStorage.saveProStatus(
+                        isPro = false,
+                        proExpiresAt = null,
+                        featureFlags = resp.featureFlags,
+                        expectedGeneration = generation
+                    )
                     _uiState.update {
                         it.copy(
                             isPurchasing = false,
                             isPro = secureStorage.isPro,
+                            proExpiresAt = null,
                             error = if (silent) null else "Subscription couldn't be verified yet. Please tap Restore Purchases shortly."
                         )
                     }
