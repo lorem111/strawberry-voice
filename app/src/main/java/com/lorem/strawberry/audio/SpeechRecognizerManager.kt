@@ -15,6 +15,7 @@ import android.speech.RecognitionSupport
 import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import androidx.core.os.HandlerCompat
 import com.lorem.strawberry.core.AppLogger
@@ -643,6 +644,11 @@ class SpeechRecognizerManager @Inject constructor(
 
     private fun probeRecognitionSupportOnce(recognizer: SpeechRecognizer) {
         if (didProbeSupport || isProbingSupport || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        probeRecognitionSupportApi33(recognizer)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun probeRecognitionSupportApi33(recognizer: SpeechRecognizer) {
         isProbingSupport = true
         runCatching {
             val probeIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
