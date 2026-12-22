@@ -112,13 +112,18 @@ class MainActivity : ComponentActivity() {
                 val sharedPayload by sharedPayloadFlow.collectAsState()
                 val shouldReview by reviewPromptManager.shouldPromptReview.collectAsState()
                 val convState by orchestrator.state.collectAsState()
+                val appSettings by settingsDataStore.settings.collectAsState(initial = com.lorem.strawberry.settings.AppSettings())
 
-                // Calm review prompt: wait until conversation is smoothly Idle for 2s and never interrupt ASSIST launches
-                LaunchedEffect(shouldReview, convState) {
-                    if (shouldReview && convState is ConversationState.Idle && !autoStartListening) {
-                        delay(2000)
-                        if (orchestrator.state.value is ConversationState.Idle) {
-                            reviewPromptManager.launchIfEligible(this@MainActivity)
+                // Calm review prompt: wait until conversation is smoothly Idle for 2.5s,
+                // never interrupt Car Mode (driving safety) or quick ACTION_ASSIST launches.
+                LaunchedEffect(shouldReview, convState, appSettings.carMode) {
+                    if (shouldReview && convState is ConversationState.Idle && !autoStartListening && !appSettings.carMode) {
+                        delay(2500)
+                        if (orchestrator.state.value is ConversationState.Idle && !appSettings.carMode) {
+                            reviewPromptManager.launchIfEligible(
+                                activity = this@MainActivity,
+                                isCarMode = appSettings.carMode
+                            )
                         }
                     }
                 }

@@ -78,6 +78,9 @@ class SettingsDataStore @Inject constructor(
         val BARGE_IN = booleanPreferencesKey("barge_in")
         val COMPLETED_TURNS = intPreferencesKey("completed_turns")
         val LAST_REVIEW_PROMPT_MS = longPreferencesKey("last_review_prompt_ms")
+        val ACTIVE_DAYS_COUNT = intPreferencesKey("active_days_count")
+        val LAST_ACTIVE_DAY_EPOCH = longPreferencesKey("last_active_day_epoch")
+        val REVIEW_PROMPT_COUNT = intPreferencesKey("review_prompt_count")
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data
@@ -137,23 +140,54 @@ class SettingsDataStore @Inject constructor(
         }
     }
 
-    suspend fun incrementCompletedTurns(): Int {
-        var next = 0
+    data class ReviewEngagementStats(
+        val completedTurns: Int,
+        val distinctActiveDays: Int,
+        val lastPromptMs: Long,
+        val promptCount: Int
+    )
+
+    suspend fun incrementCompletedTurns(todayEpochDay: Long = java.time.LocalDate.now().toEpochDay()): ReviewEngagementStats {
+        var result = ReviewEngagementStats(0, 0, 0L, 0)
         context.dataStore.edit { prefs ->
-            next = (prefs[Keys.COMPLETED_TURNS] ?: 0) + 1
-            prefs[Keys.COMPLETED_TURNS] = next
+            val nextTurns = (prefs[Keys.COMPLETED_TURNS] ?: 0) + 1
+            prefs[Keys.COMPLETED_TURNS] = nextTurns
+
+            val prevDay = prefs[Keys.LAST_ACTIVE_DAY_EPOCH] ?: Long.MIN_VALUE
+            val prevDaysCount = prefs[Keys.ACTIVE_DAYS_COUNT] ?: 0
+            val nextDaysCount = if (prevDay != todayEpochDay) {
+                prefs[Keys.LAST_ACTIVE_DAY_EPOCH] = todayEpochDay
+                val updated = prevDaysCount + 1
+                prefs[Keys.ACTIVE_DAYS_COUNT] = updated
+                updated
+            } else {
+                prevDaysCount.coerceAtLeast(1)
+            }
+
+            result = ReviewEngagementStats(
+                completedTurns = nextTurns,
+                distinctActiveDays = nextDaysCount,
+                lastPromptMs = prefs[Keys.LAST_REVIEW_PROMPT_MS] ?: 0L,
+                promptCount = prefs[Keys.REVIEW_PROMPT_COUNT] ?: 0
+            )
         }
-        return next
+        return result
     }
 
-    suspend fun getReviewStats(): Pair<Int, Long> {
+    suspend fun getReviewStats(): ReviewEngagementStats {
         val prefs = context.dataStore.data.first()
-        return (prefs[Keys.COMPLETED_TURNS] ?: 0) to (prefs[Keys.LAST_REVIEW_PROMPT_MS] ?: 0L)
+        return ReviewEngagementStats(
+            completedTurns = prefs[Keys.COMPLETED_TURNS] ?: 0,
+            distinctActiveDays = prefs[Keys.ACTIVE_DAYS_COUNT] ?: 0,
+            lastPromptMs = prefs[Keys.LAST_REVIEW_PROMPT_MS] ?: 0L,
+            promptCount = prefs[Keys.REVIEW_PROMPT_COUNT] ?: 0
+        )
     }
 
     suspend fun markReviewPrompted(nowMs: Long = System.currentTimeMillis()) {
         context.dataStore.edit { prefs ->
             prefs[Keys.LAST_REVIEW_PROMPT_MS] = nowMs
+            prefs[Keys.REVIEW_PROMPT_COUNT] = (prefs[Keys.REVIEW_PROMPT_COUNT] ?: 0) + 1
         }
     }
 
