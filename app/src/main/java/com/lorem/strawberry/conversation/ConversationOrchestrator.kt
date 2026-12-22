@@ -13,6 +13,7 @@ import com.lorem.strawberry.core.ChatTurn
 import com.lorem.strawberry.core.ForegroundController
 import com.lorem.strawberry.core.LlmClient
 import com.lorem.strawberry.core.NoOpAudioFocusController
+import com.lorem.strawberry.core.ReplyCompletion
 import com.lorem.strawberry.core.ScoController
 import com.lorem.strawberry.core.SpeechInput
 import com.lorem.strawberry.core.SpeechState
@@ -268,13 +269,18 @@ class ConversationOrchestrator(
     private var turnGeneration: Long = 0L
     private var relistenJob: Job? = null
     private var selectChatJob: Job? = null
+    private var chatSelectionGeneration: Long = 0L
+    private var pendingSelectChatId: Long? = null
     private var speechExplicitlyStopped: Boolean = false
 
     private inner class SpeakSession(
         var tts: TtsEngine,
-        val autoRelisten: Boolean = true
+        var autoRelisten: Boolean = true
     ) {
         val sentences = Channel<String>(Channel.UNLIMITED)
+        var producerFinished: Boolean = false
+        var playbackFinished: Boolean = false
+        var playbackFailed: Boolean = false
         var job: Job? = null
     }
 
@@ -363,14 +369,14 @@ class ConversationOrchestrator(
     fun sendTextMessage(text: String, imagePaths: List<String> = emptyList()) {
         val trimmed = text.trim()
         if (trimmed.isEmpty() && imagePaths.isEmpty()) return
-        selectChatJob?.cancel()
-        selectChatJob = null
         cancelActiveTurn(resetToIdle = false)
         speech.stopListening()
         submitQuery(trimmed, imagePaths, speakResponse = false)
     }
 
     fun newChat() {
+        chatSelectionGeneration++
+        pendingSelectChatId = null
         selectChatJob?.cancel()
         selectChatJob = null
         cancelActiveTurn(resetToIdle = true)
@@ -383,32 +389,56 @@ class ConversationOrchestrator(
     }
 
     fun selectChat(chatId: Long) {
-        if (_activeChatId.value == chatId) return
+        if (_activeChatId.value == chatId && pendingSelectChatId == null) return
+        if (pendingSelectChatId == chatId && selectChatJob?.isActive == true) return
+        val selectionGen = ++chatSelectionGeneration
+        pendingSelectChatId = chatId
         selectChatJob?.cancel()
         cancelActiveTurn(resetToIdle = true)
         speech.stopListening()
+        _activeChatId.value = null
+        conversationHistory.clear()
         _lastError.value = null
         _lastActionNotice.value = null
         _followUpSuggestions.value = emptyList()
         selectChatJob = scope.launch {
-            val loaded = chatStore.getHistory(chatId).map {
-                ChatTurn(role = it.role, text = it.text, imagePaths = it.imagePaths)
+            try {
+                val loaded = chatStore.getHistory(chatId).map {
+                    ChatTurn(role = it.role, text = it.text, imagePaths = it.imagePaths)
+                }
+                if (selectionGen != chatSelectionGeneration) return@launch
+                conversationHistory.clear()
+                conversationHistory += loaded
+                trimHistory()
+                _activeChatId.value = chatId
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.e(TAG, "Failed to load chat history for chatId=$chatId", e)
+                if (selectionGen == chatSelectionGeneration) {
+                    _lastError.value = "Couldn't load that conversation — please try again."
+                }
+            } finally {
+                if (selectionGen == chatSelectionGeneration) {
+                    pendingSelectChatId = null
+                }
             }
-            conversationHistory.clear()
-            conversationHistory += loaded
-            trimHistory()
-            _activeChatId.value = chatId
         }
     }
 
     fun deleteChat(chatId: Long) {
-        selectChatJob?.cancel()
-        selectChatJob = null
+        val isTargetActiveOrPending = _activeChatId.value == chatId || pendingSelectChatId == chatId
+        if (isTargetActiveOrPending) {
+            newChat()
+        }
         scope.launch {
-            if (_activeChatId.value == chatId) {
-                newChat()
+            try {
+                chatStore.deleteChat(chatId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.e(TAG, "Failed to delete chatId=$chatId", e)
             }
-            chatStore.deleteChat(chatId)
         }
     }
 
@@ -552,7 +582,9 @@ class ConversationOrchestrator(
     // ---- Speak session (gapless sentence-pipelined TTS + prefetch + audio focus) ----------
 
     private fun ensureSpeakSession(autoRelisten: Boolean = true): Boolean {
-        if (speakSession != null) return true
+        speakSession?.let { existing ->
+            return !existing.playbackFailed
+        }
         val tts = activeTts.value ?: fallbackTts.value
         if (tts == null) {
             logger.w(TAG, "No TTS engine available, skipping speech")
@@ -588,23 +620,34 @@ class ConversationOrchestrator(
             }
             while (pendingNext != null) {
                 val current = pendingNext
-                // Peek next sentence if already buffered in channel and prefetch it for 0ms gap!
+                // Peek next sentence if already buffered in channel, but only prefetch it AFTER
+                // speak(current) has synchronously claimed its own prefetched Deferred.
                 val bufferedNext = session.sentences.tryReceive().getOrNull()
-                if (bufferedNext != null) {
-                    session.tts.prefetch(bufferedNext)
+                val ok = speakSentenceWithFailover(session, current) {
+                    bufferedNext?.let { next -> session.tts.prefetch(next) }
                 }
-                val ok = speakSentenceWithFailover(session, current)
-                if (!ok) break
+                if (!ok) {
+                    session.tts.stop()
+                    session.playbackFailed = true
+                    break
+                }
                 pendingNext = bufferedNext ?: if (iter.hasNext()) iter.next() else null
             }
-            session.tts.endSessionAndAwaitPlayback()
-            onSpeakSessionComplete(session)
+            if (!session.playbackFailed) {
+                session.tts.endSessionAndAwaitPlayback()
+            }
+            session.playbackFinished = true
+            tryCompleteSpeakSession(session)
         }
         return true
     }
 
-    private suspend fun speakSentenceWithFailover(session: SpeakSession, sentence: String): Boolean {
-        if (trySpeakOnce(session.tts, sentence)) return true
+    private suspend fun speakSentenceWithFailover(
+        session: SpeakSession,
+        sentence: String,
+        onDispatched: () -> Unit = {}
+    ): Boolean {
+        if (trySpeakOnce(session.tts, sentence, onDispatched)) return true
 
         val backup = fallbackTts.value
         if (backup != null && backup !== session.tts) {
@@ -613,12 +656,16 @@ class ConversationOrchestrator(
             session.tts = backup
             backup.beginSession()
             _lastError.value = null
-            return trySpeakOnce(backup, sentence)
+            return trySpeakOnce(backup, sentence, onDispatched)
         }
         return false
     }
 
-    private suspend fun trySpeakOnce(engine: TtsEngine, sentence: String): Boolean {
+    private suspend fun trySpeakOnce(
+        engine: TtsEngine,
+        sentence: String,
+        onDispatched: () -> Unit = {}
+    ): Boolean {
         val started = CompletableDeferred<TtsState>()
         val finished = CompletableDeferred<TtsState>()
         val armed = AtomicBoolean(false)
@@ -638,6 +685,8 @@ class ConversationOrchestrator(
         try {
             armed.set(true)
             engine.speak(sentence)
+            // speak() has synchronously claimed any matching prefetched Deferred; safe to prefetch next.
+            onDispatched()
             val immediate = engine.state.value
             if (immediate is TtsState.Error || immediate is TtsState.Speaking) {
                 started.complete(immediate)
@@ -652,7 +701,12 @@ class ConversationOrchestrator(
                 return afterStart !is TtsState.Error
             }
             val endState = withTimeoutOrNull(60_000L) { finished.await() }
-            return endState != null && endState !is TtsState.Error
+            if (endState == null) {
+                logger.w(TAG, "TTS completion timed out after 60s on ${engine.id}; stopping engine")
+                engine.stop()
+                return false
+            }
+            return endState !is TtsState.Error
         } finally {
             observer.cancel()
         }
@@ -665,7 +719,7 @@ class ConversationOrchestrator(
         speakSession?.sentences?.trySend(clean)
     }
 
-    private fun finishSpeakSession() {
+    private fun finishSpeakSession(suppressAutoRelisten: Boolean = false) {
         val session = speakSession
         if (session == null) {
             if (_state.value is ConversationState.Thinking) {
@@ -673,7 +727,12 @@ class ConversationOrchestrator(
             }
             return
         }
+        if (suppressAutoRelisten) {
+            session.autoRelisten = false
+        }
+        session.producerFinished = true
         session.sentences.close()
+        tryCompleteSpeakSession(session)
     }
 
     private fun cancelSpeakSession() {
@@ -686,11 +745,26 @@ class ConversationOrchestrator(
         audioFocus.abandon()
     }
 
+    private fun tryCompleteSpeakSession(session: SpeakSession) {
+        if (speakSession !== session) return
+        if (!session.producerFinished || !session.playbackFinished) {
+            if (session.playbackFailed && !session.producerFinished && _state.value is ConversationState.Speaking) {
+                audioFocus.abandon()
+                speech.stopListening()
+                setState(ConversationState.Thinking)
+            }
+            return
+        }
+        onSpeakSessionComplete(session)
+    }
+
     private fun onSpeakSessionComplete(session: SpeakSession) {
         if (speakSession !== session) return
         speakSession = null
         audioFocus.abandon()
-        if (_state.value !is ConversationState.Speaking) return
+        val isExpectedState = _state.value is ConversationState.Speaking ||
+            (session.playbackFailed && _state.value is ConversationState.Thinking)
+        if (!isExpectedState) return
 
         if (!session.autoRelisten) {
             setState(ConversationState.Idle)
@@ -761,6 +835,8 @@ class ConversationOrchestrator(
 
         cancelActiveTurn(resetToIdle = false)
         val gen = ++turnGeneration
+        val selectionGen = chatSelectionGeneration
+        val expectedSelectChatId = pendingSelectChatId
         setState(ConversationState.Thinking)
         _streamingText.value = null
         _lastError.value = null
@@ -769,22 +845,41 @@ class ConversationOrchestrator(
 
         turnJob = scope.launch {
             try {
-                val chatId = ensureActiveChat(text.ifBlank { "Image" })
-                if (gen != turnGeneration) return@launch
+                // If the user tapped a chat and immediately sent a message, wait for that selection
+                // to finish loading instead of targeting the previous chat.
+                val pendingSelect = selectChatJob
+                if (pendingSelect != null && pendingSelect.isActive) {
+                    pendingSelect.join()
+                }
+                if (gen != turnGeneration || selectionGen != chatSelectionGeneration) return@launch
+                if (expectedSelectChatId != null && _activeChatId.value != expectedSelectChatId) {
+                    failThinking("Couldn't load that conversation — please try again.", speakResponse)
+                    return@launch
+                }
+
+                val chatId = try {
+                    ensureActiveChat(text.ifBlank { "Image" }, selectionGen)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    logger.e(TAG, "Failed to create chat", e)
+                    failThinking("Couldn't save your message — please try again.", speakResponse)
+                    return@launch
+                } ?: return@launch
+                if (gen != turnGeneration || selectionGen != chatSelectionGeneration) return@launch
 
                 // Direct explicit "Remember that ..." capture (works offline too!)
                 val explicitMemory = if (appendUserTurn && imagePaths.isEmpty()) {
                     MemoryStore.extractExplicitRemember(text)
                 } else null
                 if (explicitMemory != null && memoryRepository != null) {
+                    if (!persistUserMessage(chatId, text, emptyList(), speakResponse)) return@launch
                     val saved = memoryRepository.addMemory(explicitMemory)
-                    runCatching { chatStore.appendMessage(chatId, role = "user", text = text) }
                     conversationHistory.add(ChatTurn(role = "user", text = text))
                     val replyText = if (saved) "Got it — I'll remember that: $explicitMemory." else "I already have that saved in your memory."
                     _lastActionNotice.value = "Remembered: ${explicitMemory.take(42)}"
                     audioCue.playActionDone(settings.value.carMode)
-                    conversationHistory.add(ChatTurn(role = "assistant", text = replyText))
-                    runCatching { chatStore.appendMessage(chatId, role = "assistant", text = replyText) }
+                    persistAssistantMessage(chatId, replyText, replaceLast = false)
                     if (speakResponse) {
                         enqueueSentence(replyText)
                         finishSpeakSession()
@@ -801,13 +896,12 @@ class ConversationOrchestrator(
                         val confirmation = actionExecutor.execute(localAction)
                         if (confirmation != null) {
                             logger.d(TAG, "Executed offline fast-path action: $confirmation")
-                            runCatching { chatStore.appendMessage(chatId, role = "user", text = text) }
+                            if (!persistUserMessage(chatId, text, emptyList(), speakResponse)) return@launch
                             conversationHistory.add(ChatTurn(role = "user", text = text))
                             _lastActionNotice.value = confirmation
                             audioCue.playActionDone(settings.value.carMode)
                             val replyText = "$confirmation."
-                            conversationHistory.add(ChatTurn(role = "assistant", text = replyText))
-                            runCatching { chatStore.appendMessage(chatId, role = "assistant", text = replyText) }
+                            persistAssistantMessage(chatId, replyText, replaceLast = false)
                             onTurnCompleted?.invoke()
                             if (speakResponse) {
                                 enqueueSentence(replyText)
@@ -821,9 +915,7 @@ class ConversationOrchestrator(
                 }
 
                 val requestHistory: List<ChatTurn> = if (appendUserTurn) {
-                    runCatching {
-                        chatStore.appendMessage(chatId, role = "user", text = text, imagePaths = imagePaths)
-                    }
+                    if (!persistUserMessage(chatId, text, imagePaths, speakResponse)) return@launch
                     conversationHistory.add(ChatTurn(role = "user", text = text, imagePaths = imagePaths))
                     trimHistory()
                     conversationHistory.toList()
@@ -877,6 +969,29 @@ class ConversationOrchestrator(
 
                 result.fold(
                     onSuccess = { reply ->
+                        val isInterrupted = reply.completion == ReplyCompletion.INTERRUPTED ||
+                            reply.completion == ReplyCompletion.PROVIDER_ERROR
+
+                        if (isInterrupted) {
+                            val partialDisplay = VoiceActionParser.stripForStreaming(
+                                MemoryStore.stripForStreaming(reply.text)
+                            ).trim().ifBlank { reply.text.trim() }
+
+                            persistAssistantMessage(
+                                chatId = chatId,
+                                displayText = partialDisplay,
+                                replaceLast = !appendUserTurn
+                            )
+                            _lastError.value = "Response was interrupted — tap Regenerate to retry."
+
+                            if (speakResponse && speakSession != null) {
+                                finishSpeakSession(suppressAutoRelisten = true)
+                            } else {
+                                setState(ConversationState.Idle)
+                            }
+                            return@fold
+                        }
+
                         val (noMemText, newMemories) = MemoryStore.extractMemoryTags(reply.text)
                         val parsed = VoiceActionParser.parse(noMemText)
 
@@ -903,19 +1018,11 @@ class ConversationOrchestrator(
                             confirmations.joinToString(". ").ifBlank { "Done." }
                         }
 
-                        if (!appendUserTurn && conversationHistory.lastOrNull()?.role == "assistant") {
-                            conversationHistory.removeAt(conversationHistory.lastIndex)
-                            runCatching { chatStore.deleteLastAssistantMessage(chatId) }
-                        }
-
-                        _streamingText.value = null
-                        conversationHistory.add(ChatTurn(role = "assistant", text = displayText))
-                        trimHistory()
-                        runCatching {
-                            chatStore.appendMessage(chatId, role = "assistant", text = displayText)
-                        }.onFailure { e ->
-                            logger.w(TAG, "Skipped persisting message (chat likely deleted): ${e.message}")
-                        }
+                        persistAssistantMessage(
+                            chatId = chatId,
+                            displayText = displayText,
+                            replaceLast = !appendUserTurn
+                        )
 
                         if (reply.sources.isNotEmpty()) {
                             logger.d(TAG, "Reply sources: ${reply.sources.map { it.title }}")
@@ -945,6 +1052,9 @@ class ConversationOrchestrator(
                     },
                     onFailure = { error ->
                         logger.e(TAG, "LLM request failed", error)
+                        if (speakSession != null) {
+                            cancelSpeakSession()
+                        }
                         _streamingText.value = null
                         failThinking(sanitizeUserError(error.message), speakResponse)
                     }
@@ -954,6 +1064,9 @@ class ConversationOrchestrator(
             } catch (e: Exception) {
                 logger.e(TAG, "Unexpected turn failure", e)
                 if (gen == turnGeneration) {
+                    if (speakSession != null) {
+                        cancelSpeakSession()
+                    }
                     _streamingText.value = null
                     failThinking("Something went wrong — please try again.", speakResponse)
                 }
@@ -965,10 +1078,90 @@ class ConversationOrchestrator(
         }
     }
 
-    private suspend fun ensureActiveChat(firstText: String): Long = chatCreationMutex.withLock {
+    private suspend fun persistUserMessage(
+        chatId: Long,
+        text: String,
+        imagePaths: List<String>,
+        speakResponse: Boolean
+    ): Boolean {
+        return try {
+            chatStore.appendMessage(chatId, role = "user", text = text, imagePaths = imagePaths)
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.e(TAG, "Failed to persist user message", e)
+            failThinking("Couldn't save your message — please try again.", speakResponse)
+            false
+        }
+    }
+
+    private suspend fun persistAssistantMessage(
+        chatId: Long,
+        displayText: String,
+        replaceLast: Boolean
+    ) {
+        val replacingExisting = replaceLast && conversationHistory.lastOrNull()?.role == "assistant"
+        if (replacingExisting) {
+            val previousAssistant = conversationHistory.last()
+            var deletedOld = false
+            try {
+                chatStore.deleteLastAssistantMessage(chatId)
+                deletedOld = true
+                chatStore.appendMessage(chatId, role = "assistant", text = displayText)
+                conversationHistory.removeAt(conversationHistory.lastIndex)
+                conversationHistory.add(ChatTurn(role = "assistant", text = displayText))
+                trimHistory()
+                _streamingText.value = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.e(TAG, "Failed to persist regenerated assistant message", e)
+                if (deletedOld) {
+                    // Best-effort restore so regeneration failure doesn't silently drop prior history
+                    try {
+                        chatStore.appendMessage(chatId, role = "assistant", text = previousAssistant.text)
+                    } catch (restoreErr: CancellationException) {
+                        throw restoreErr
+                    } catch (_: Exception) {
+                    }
+                }
+                _streamingText.value = displayText
+                _lastError.value = "Couldn't save the reply — please try again."
+                onError?.invoke()
+            }
+            return
+        }
+
+        try {
+            chatStore.appendMessage(chatId, role = "assistant", text = displayText)
+            _streamingText.value = null
+            conversationHistory.add(ChatTurn(role = "assistant", text = displayText))
+            trimHistory()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.w(TAG, "Failed to persist assistant message: ${e.message}")
+            _streamingText.value = displayText
+            _lastError.value = "Couldn't save the reply — please try again."
+            onError?.invoke()
+        }
+    }
+
+    private suspend fun ensureActiveChat(firstText: String, expectedSelectionGen: Long): Long? = chatCreationMutex.withLock {
+        if (expectedSelectionGen != chatSelectionGeneration) return@withLock null
         _activeChatId.value?.let { return@withLock it }
         val title = cleanChatTitle(firstText)
         val id = chatStore.createChat(title)
+        if (expectedSelectionGen != chatSelectionGeneration) {
+            try {
+                chatStore.deleteChat(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+            return@withLock null
+        }
         _activeChatId.value = id
         id
     }

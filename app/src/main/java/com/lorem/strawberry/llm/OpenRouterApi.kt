@@ -6,6 +6,7 @@ import com.lorem.strawberry.core.ChatTurn
 import com.lorem.strawberry.core.ImageEncoder
 import com.lorem.strawberry.core.LlmClient
 import com.lorem.strawberry.core.LlmReply
+import com.lorem.strawberry.core.ReplyCompletion
 import com.lorem.strawberry.settings.LlmModelId
 import com.lorem.strawberry.telemetry.UsageLogger
 import io.ktor.client.*
@@ -79,10 +80,16 @@ data class StreamChoice(
 )
 
 @Serializable
+data class StreamError(
+    val message: String? = null
+)
+
+@Serializable
 data class StreamChunk(
     val choices: List<StreamChoice> = emptyList(),
     val usage: UsageInfo? = null,
-    val model: String? = null
+    val model: String? = null,
+    val error: StreamError? = null
 )
 
 @Serializable
@@ -234,12 +241,18 @@ class OpenRouterApi(
                 )
             }
 
-            val reply = response.choices.firstOrNull()?.message?.content
+            val firstChoice = response.choices.firstOrNull()
+            val reply = firstChoice?.message?.content
             if (reply == null) {
                 logger.e(TAG, "OpenRouter returned no choices (id=${response.id}, model=${response.model})")
                 Result.failure(Exception("No response received"))
             } else {
-                Result.success(LlmReply(text = reply))
+                val completion = when (firstChoice.finishReason?.lowercase()) {
+                    "length" -> ReplyCompletion.LENGTH_LIMIT
+                    "error" -> ReplyCompletion.PROVIDER_ERROR
+                    else -> ReplyCompletion.COMPLETE
+                }
+                Result.success(LlmReply(text = reply, completion = completion))
             }
         } catch (e: CancellationException) {
             throw e
@@ -279,6 +292,9 @@ class OpenRouterApi(
             var usage: UsageInfo? = null
             var usedModel: String? = null
             var retryable = false
+            var receivedDone = false
+            var finishReason: String? = null
+            var streamErrorMessage: String? = null
 
             try {
                 client.preparePost(API_URL) {
@@ -300,7 +316,10 @@ class OpenRouterApi(
                         val line = channel.readUTF8Line() ?: break
                         if (!line.startsWith("data:")) continue
                         val payload = line.removePrefix("data:").trim()
-                        if (payload == "[DONE]") break
+                        if (payload == "[DONE]") {
+                            receivedDone = true
+                            break
+                        }
 
                         val chunk = try {
                             json.decodeFromString<StreamChunk>(payload)
@@ -308,9 +327,16 @@ class OpenRouterApi(
                             logger.w(TAG, "Unparseable stream chunk: ${payload.take(200)}")
                             continue
                         }
+                        if (chunk.error != null) {
+                            streamErrorMessage = chunk.error.message ?: "Provider error"
+                            logger.e(TAG, "OpenRouter SSE error chunk: $streamErrorMessage")
+                            break
+                        }
                         chunk.usage?.let { usage = it }
                         chunk.model?.let { usedModel = it }
-                        chunk.choices.firstOrNull()?.delta?.content?.let { delta ->
+                        val firstChoice = chunk.choices.firstOrNull()
+                        firstChoice?.finishReason?.takeIf { it.isNotBlank() }?.let { finishReason = it }
+                        firstChoice?.delta?.content?.let { delta ->
                             if (delta.isNotEmpty()) {
                                 fullText.append(delta)
                                 onDelta(delta)
@@ -329,8 +355,11 @@ class OpenRouterApi(
                 }
 
                 if (fullText.isEmpty()) {
-                    logger.e(TAG, "OpenRouter stream produced no content (attempt $attempt)")
-                    lastError = Exception("No response received — please try again.")
+                    logger.e(TAG, "OpenRouter stream produced no content (attempt $attempt, error=$streamErrorMessage)")
+                    lastError = Exception(
+                        if (streamErrorMessage != null) "Connection issue — please try again."
+                        else "No response received — please try again."
+                    )
                     if (attempt < maxAttempts) {
                         delay(600)
                         continue
@@ -338,14 +367,31 @@ class OpenRouterApi(
                     return Result.failure(lastError)
                 }
 
-                return Result.success(LlmReply(text = fullText.toString()))
+                val normalizedFinish = finishReason?.lowercase()
+                val completion = when {
+                    streamErrorMessage != null || normalizedFinish == "error" -> ReplyCompletion.PROVIDER_ERROR
+                    normalizedFinish == "length" -> ReplyCompletion.LENGTH_LIMIT
+                    receivedDone || normalizedFinish == "stop" || normalizedFinish == "end_turn" || normalizedFinish == "tool_calls" ->
+                        ReplyCompletion.COMPLETE
+                    else -> {
+                        logger.w(TAG, "OpenRouter stream closed without [DONE] or normal finish_reason (finishReason=$finishReason)")
+                        ReplyCompletion.INTERRUPTED
+                    }
+                }
+
+                return Result.success(LlmReply(text = fullText.toString(), completion = completion))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 logger.e(TAG, "OpenRouter streaming request failed (attempt $attempt)", e)
-                // Surface partial text if we already streamed content to the user
+                // Surface partial text if we already streamed content to the user, marked INTERRUPTED
                 if (fullText.isNotEmpty()) {
-                    return Result.success(LlmReply(text = fullText.toString()))
+                    return Result.success(
+                        LlmReply(
+                            text = fullText.toString(),
+                            completion = ReplyCompletion.INTERRUPTED
+                        )
+                    )
                 }
                 lastError = Exception(friendlyTransportError(e))
                 val isNetworkBlip = retryable || e is java.io.IOException || e is io.ktor.client.plugins.HttpRequestTimeoutException

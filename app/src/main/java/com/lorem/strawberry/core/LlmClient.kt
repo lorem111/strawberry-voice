@@ -5,9 +5,17 @@ data class LlmSource(
     val uri: String
 )
 
+enum class ReplyCompletion {
+    COMPLETE,
+    INTERRUPTED,
+    LENGTH_LIMIT,
+    PROVIDER_ERROR
+}
+
 data class LlmReply(
     val text: String,
-    val sources: List<LlmSource> = emptyList()
+    val sources: List<LlmSource> = emptyList(),
+    val completion: ReplyCompletion = ReplyCompletion.COMPLETE
 )
 
 /**

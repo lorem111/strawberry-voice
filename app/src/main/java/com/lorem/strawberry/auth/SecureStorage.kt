@@ -129,6 +129,7 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
 
     /** Write the Cartesia token and its expiry in a single commit so a reader never
      * observes a new token paired with an old expiry (or vice versa). */
+    @Synchronized
     fun setCartesiaCredentials(token: String?, expiresAt: String?, expectedGeneration: Long? = null) {
         if (expectedGeneration != null && authGeneration.get() != expectedGeneration) return
         securePrefs.edit()
@@ -204,6 +205,7 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
         return System.currentTimeMillis() >= expMs - bufferMs
     }
 
+    @Synchronized
     fun saveProStatus(
         isPro: Boolean,
         proExpiresAt: String? = null,
@@ -251,6 +253,7 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
      * Save free Guest Mode credentials. Refuses to overwrite an active signed-in session
      * or a stale auth generation (prevents late in-flight guest calls from signing the user out).
      */
+    @Synchronized
     fun saveGuestCredentials(openRouterKey: String, expectedGeneration: Long? = null): Boolean {
         if (openRouterKey.isBlank()) return false
         if (isSignedIn) return false
@@ -265,9 +268,12 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
 
     /**
      * Atomically writes the authenticated session in a single editor commit.
-     * Returns false without modifying storage if [response.openRouterKey] is missing.
+     * Returns false without modifying storage if [expectedGeneration] is stale or
+     * [response.openRouterKey] is missing.
      */
-    fun saveAuthResponse(response: AuthResponse): Boolean {
+    @Synchronized
+    fun saveAuthResponse(response: AuthResponse, expectedGeneration: Long? = null): Boolean {
+        if (expectedGeneration != null && authGeneration.get() != expectedGeneration) return false
         val apiKey = response.openRouterKey
         if (apiKey.isNullOrBlank()) {
             Log.e(TAG, "Refusing to save auth response with missing API key")
@@ -310,6 +316,7 @@ class SecureStorage @Inject constructor(@ApplicationContext context: Context) {
         return true
     }
 
+    @Synchronized
     fun clearAll(keepInstallId: Boolean = true) {
         authGeneration.incrementAndGet()
         val preservedInstallId = if (keepInstallId) securePrefs.getString(KEY_INSTALL_ID, null) else null

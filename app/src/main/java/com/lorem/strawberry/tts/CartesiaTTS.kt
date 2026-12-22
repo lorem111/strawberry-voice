@@ -133,7 +133,7 @@ class CartesiaTTS(
         val voiceId = CartesiaVoices.resolveValid(voice)
         val key = "$voiceId|$speechRate|$text"
         synchronized(prefetchLock) {
-            if (prefetchedKey == key && prefetchedDeferred != null) return
+            if (prefetchedKey == key && prefetchedDeferred?.isCancelled == false) return
             prefetchedDeferred?.cancel()
             prefetchedKey = key
             prefetchedDeferred = scope.async {
@@ -178,6 +178,10 @@ class CartesiaTTS(
         }
     }
 
+    /**
+     * Synchronously claims any matching prefetched [Deferred] before returning so callers
+     * can safely invoke [prefetch] for the following sentence immediately after [speak].
+     */
     override fun speak(text: String) {
         val voiceId = CartesiaVoices.resolveValid(voice)
         endSessionJob?.cancel()

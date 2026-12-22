@@ -8,110 +8,75 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
 import com.lorem.strawberry.settings.OledPillTopBar
-import com.lorem.strawberry.telemetry.UsageLogger
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
 
 private const val TAG = "SignInScreen"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SignInScreen(
-    secureStorage: SecureStorage,
-    authService: AuthService,
     onSignInComplete: () -> Unit,
-    onContinueAsGuest: () -> Unit
+    onContinueAsGuest: () -> Unit,
+    viewModel: SignInViewModel = hiltViewModel()
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-
-    val googleSignInManager = remember { GoogleSignInManager(context) }
-
-    var isLoading by rememberSaveable { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    val appContext = context.applicationContext
+    val googleSignInManager = remember(appContext) { GoogleSignInManager(appContext) }
+    val uiState by viewModel.uiState.collectAsState()
+    var hasDeliveredSuccess by remember { mutableStateOf(false) }
 
     val signInLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         Log.d(TAG, "Sign-in result received: ${result.resultCode}")
-
-        val googleResult = googleSignInManager.handleSignInResult(result.data)
-
-        googleResult.fold(
+        googleSignInManager.handleSignInResult(result.data).fold(
             onSuccess = { idToken ->
-                Log.d(TAG, "Got ID token, calling auth server...")
-                scope.launch {
-                    try {
-                        val authResult = authService.authenticate(idToken)
-                        authResult.fold(
-                            onSuccess = { response ->
-                                if (secureStorage.saveAuthResponse(response)) {
-                                    UsageLogger.setUserEmail(response.user?.email)
-                                    UsageLogger.setSessionToken(secureStorage.sessionToken)
-                                    isLoading = false
-                                    onSignInComplete()
-                                } else {
-                                    error = "Sign-in succeeded, but your account couldn't be initialized. Please try again."
-                                    isLoading = false
-                                }
-                            },
-                            onFailure = { e ->
-                                Log.e(TAG, "Auth server error: ${e.message}", e)
-                                error = "Couldn't complete sign-in. Please check your connection and try again."
-                                isLoading = false
-                            }
-                        )
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Auth request failed: ${e.message}", e)
-                        error = "Couldn't complete sign-in. Please try again."
-                        isLoading = false
-                    }
-                }
+                viewModel.authenticateWithIdToken(idToken)
             },
             onFailure = { e ->
-                isLoading = false
-                if (e is SignInCancelledException) {
-                    error = null
-                } else {
-                    Log.e(TAG, "Google sign-in failed: ${e.message}", e)
-                    error = e.message?.takeIf { it.isNotBlank() } ?: "Couldn't sign in with Google. Please try again."
-                }
+                viewModel.onGoogleSignInFailed(e)
             }
         )
     }
 
-    fun performSignIn() {
-        Log.d(TAG, "Starting sign-in (clearing cached Google account for account picker)...")
-        isLoading = true
-        error = null
-
-        scope.launch {
-            googleSignInManager.signOutForAccountPicker()
-            val signInIntent = googleSignInManager.getSignInIntent()
-            if (signInIntent == null) {
-                isLoading = false
-                error = "Google Sign-In isn't configured in this build."
-                return@launch
-            }
+    LaunchedEffect(viewModel) {
+        viewModel.launchIntentEvent.collect { signInIntent ->
             runCatching {
+                viewModel.onGooglePickerLaunched()
                 signInLauncher.launch(signInIntent)
             }.onFailure { e ->
                 Log.e(TAG, "Failed to launch Google Sign-In intent", e)
-                isLoading = false
-                error = "Google Sign-In isn't available on this device."
+                viewModel.onLaunchFailed("Google Sign-In isn't available on this device.")
             }
         }
     }
+
+    LaunchedEffect(uiState) {
+        if (uiState is SignInUiState.Success && !hasDeliveredSuccess) {
+            hasDeliveredSuccess = true
+            onSignInComplete()
+        }
+    }
+
+    val isBusy = uiState is SignInUiState.PreparingPicker ||
+        uiState is SignInUiState.AwaitingGoogle ||
+        uiState is SignInUiState.Authenticating ||
+        uiState is SignInUiState.Success
+
+    val statusText = when (uiState) {
+        SignInUiState.PreparingPicker, SignInUiState.AwaitingGoogle -> "Opening Google Sign-In…"
+        SignInUiState.Authenticating, SignInUiState.Success -> "Signing in…"
+        else -> ""
+    }
+
+    val errorMessage = (uiState as? SignInUiState.Error)?.message
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -178,17 +143,17 @@ fun SignInScreen(
 
             Spacer(modifier = Modifier.height(28.dp))
 
-            if (isLoading) {
+            if (isBusy) {
                 CircularProgressIndicator()
                 Spacer(modifier = Modifier.height(16.dp))
                 Text(
-                    text = "Signing in…",
+                    text = statusText,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             } else {
                 Button(
-                    onClick = { performSignIn() },
+                    onClick = { viewModel.prepareAccountPicker(googleSignInManager) },
                     shape = RoundedCornerShape(999.dp),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -206,7 +171,7 @@ fun SignInScreen(
                     Text("Continue in Free Guest Mode")
                 }
 
-                error?.let { errorMessage ->
+                errorMessage?.let { message ->
                     Spacer(modifier = Modifier.height(16.dp))
                     Surface(
                         shape = RoundedCornerShape(16.dp),
@@ -214,7 +179,7 @@ fun SignInScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = errorMessage,
+                            text = message,
                             modifier = Modifier.padding(16.dp),
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             textAlign = TextAlign.Center

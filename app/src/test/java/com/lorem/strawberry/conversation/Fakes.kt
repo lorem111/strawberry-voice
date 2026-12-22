@@ -80,7 +80,11 @@ class FakeSco : ScoController {
     override fun destroy() {}
 }
 
-class FakeTts(override val id: String = "fake", var failNextSpeak: Boolean = false) : TtsEngine {
+class FakeTts(
+    override val id: String = "fake",
+    var failNextSpeak: Boolean = false,
+    var alwaysFail: Boolean = false
+) : TtsEngine {
     val stateFlow = MutableStateFlow<TtsState>(TtsState.Idle)
     override val state: StateFlow<TtsState> = stateFlow
     override var voice: String? = null
@@ -88,18 +92,55 @@ class FakeTts(override val id: String = "fake", var failNextSpeak: Boolean = fal
     override var speechRate: Float = 1.0f
 
     val spoken = mutableListOf<String>()
+    val prefetched = mutableListOf<String>()
+    val events = mutableListOf<String>()
+    var stopCalls = 0
+
+    // Single-slot prefetch model mirroring CartesiaTTS to verify prefetch-claim sequencing
+    private var activePrefetchSlot: String? = null
+    var synthesisCount = 0
+    var prefetchHits = 0
+    var prefetchOverwrites = 0
+
+    override fun beginSession() {
+        activePrefetchSlot = null
+    }
+
+    override fun prefetch(text: String) {
+        prefetched += text
+        events += "prefetch:$text"
+        if (activePrefetchSlot != null && activePrefetchSlot != text) {
+            prefetchOverwrites++
+        }
+        activePrefetchSlot = text
+        synthesisCount++
+    }
 
     override fun speak(text: String) {
-        if (failNextSpeak) {
+        events += "speak:$text"
+        val claimedPrefetch = if (activePrefetchSlot == text) {
+            activePrefetchSlot = null
+            prefetchHits++
+            true
+        } else {
+            false
+        }
+        if (alwaysFail || failNextSpeak) {
             failNextSpeak = false
             stateFlow.value = TtsState.Error("Simulated TTS error")
             return
+        }
+        if (!claimedPrefetch) {
+            synthesisCount++
         }
         spoken += text
         stateFlow.value = TtsState.Speaking()
     }
 
     override fun stop() {
+        stopCalls++
+        activePrefetchSlot = null
+        events += "stop"
         stateFlow.value = TtsState.Idle
     }
 
@@ -140,6 +181,9 @@ class FakeChatStore : ChatStore {
     private val chatsFlow = MutableStateFlow<List<ChatSummary>>(emptyList())
     private val messageFlows = mutableMapOf<Long, MutableStateFlow<List<StoredMessage>>>()
 
+    var getHistoryHook: (suspend (Long) -> Unit)? = null
+    var failNextAppendError: Exception? = null
+
     override val chats: Flow<List<ChatSummary>> = chatsFlow
 
     private fun flowFor(chatId: Long) =
@@ -154,10 +198,17 @@ class FakeChatStore : ChatStore {
     }
 
     override suspend fun appendMessage(chatId: Long, role: String, text: String, imagePaths: List<String>) {
+        failNextAppendError?.let { err ->
+            failNextAppendError = null
+            throw err
+        }
         flowFor(chatId).value += StoredMessage(nextMessageId++, role, text, imagePaths)
     }
 
-    override suspend fun getHistory(chatId: Long): List<StoredMessage> = flowFor(chatId).value
+    override suspend fun getHistory(chatId: Long): List<StoredMessage> {
+        getHistoryHook?.invoke(chatId)
+        return flowFor(chatId).value
+    }
 
     override suspend fun deleteLastAssistantMessage(chatId: Long) {
         val current = flowFor(chatId).value

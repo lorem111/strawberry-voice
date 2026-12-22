@@ -278,27 +278,30 @@ fun MainNavigation(
         if (!secureStorage.hasAnyCredentials()) {
             ensureGuestCredentials()
         } else if (secureStorage.hasValidCredentials() && secureStorage.isSessionExpiringSoon()) {
+            val gen = secureStorage.currentAuthGeneration
             val expectedEmail = secureStorage.userEmail?.trim()?.lowercase()
-            GoogleSignInManager(context).silentSignIn().fold(
-                onSuccess = { idToken ->
-                    authService.authenticate(idToken).fold(
-                        onSuccess = { resp ->
-                            val respEmail = resp.user?.email?.trim()?.lowercase()
-                            // Never silently switch to a different Google identity
-                            if (expectedEmail == null || respEmail == null || respEmail == expectedEmail) {
-                                if (secureStorage.saveAuthResponse(resp)) {
-                                    UsageLogger.setUserEmail(resp.user?.email)
-                                    UsageLogger.setSessionToken(secureStorage.sessionToken)
+            if (expectedEmail != null) {
+                GoogleSignInManager(context).silentSignIn().fold(
+                    onSuccess = { idToken ->
+                        authService.authenticate(idToken).fold(
+                            onSuccess = { resp ->
+                                val respEmail = resp.user?.email?.trim()?.lowercase()
+                                // Never silently switch to a different Google identity or accept a missing email
+                                if (respEmail != null && respEmail == expectedEmail) {
+                                    if (secureStorage.saveAuthResponse(resp, expectedGeneration = gen)) {
+                                        UsageLogger.setUserEmail(resp.user?.email)
+                                        UsageLogger.setSessionToken(secureStorage.sessionToken)
+                                    }
+                                } else {
+                                    Log.w(TAG, "Skipped silent session renewal: account mismatch or missing email")
                                 }
-                            } else {
-                                Log.w(TAG, "Skipped silent session renewal: account mismatch")
-                            }
-                        },
-                        onFailure = { /* Keep working with existing key; Local TTS fallback handles voice. */ }
-                    )
-                },
-                onFailure = { /* Silent re-auth unavailable; Local TTS fallback handles voice. */ }
-            )
+                            },
+                            onFailure = { /* Keep working with existing key; Local TTS fallback handles voice. */ }
+                        )
+                    },
+                    onFailure = { /* Silent re-auth unavailable; Local TTS fallback handles voice. */ }
+                )
+            }
         }
     }
 
@@ -325,8 +328,6 @@ fun MainNavigation(
         }
         composable("signin") {
             SignInScreen(
-                secureStorage = secureStorage,
-                authService = authService,
                 onSignInComplete = {
                     guestConnecting = false
                     guestError = null

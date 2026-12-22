@@ -115,7 +115,7 @@ fun AssistantScreen(
     val audioLevel by viewModel.audioLevel.collectAsState()
     val chats by viewModel.chats.collectAsState()
     val activeChatId by viewModel.activeChatId.collectAsState()
-    val pendingImagePaths by viewModel.pendingImagePaths.collectAsState()
+    val composerDraft by viewModel.composerDraft.collectAsState()
     val isOnline by viewModel.isOnline.collectAsState()
     val context = LocalContext.current
     val activity = context as? Activity
@@ -284,10 +284,12 @@ fun AssistantScreen(
                 activeChatId = activeChatId,
                 canExport = uiState.messages.any { !it.isLoading && !it.isStreaming },
                 onNewChat = {
+                    composerText = ""
                     viewModel.newChat()
                     scope.launch { drawerState.close() }
                 },
                 onSelectChat = {
+                    composerText = ""
                     viewModel.selectChat(it)
                     scope.launch { drawerState.close() }
                 },
@@ -317,6 +319,7 @@ fun AssistantScreen(
                     },
                     onNewChat = {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        composerText = ""
                         viewModel.newChat()
                     },
                     onOpenSettings = onNavigateToSettings
@@ -625,7 +628,9 @@ fun AssistantScreen(
                     isThinking = uiState.isThinking,
                     audioLevel = audioLevel,
                     hasPermission = hasPermission,
-                    pendingImagePaths = pendingImagePaths,
+                    pendingImagePaths = composerDraft.imagePaths,
+                    importingImageCount = composerDraft.importingCount,
+                    draftGeneration = composerDraft.generation,
                     onSendMessage = {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         viewModel.sendMessage(it)
@@ -926,7 +931,9 @@ private fun ComposerPillBar(
     audioLevel: Float,
     hasPermission: Boolean,
     pendingImagePaths: List<String>,
-    onSendMessage: (String) -> Unit,
+    importingImageCount: Int,
+    draftGeneration: Long,
+    onSendMessage: (String) -> Boolean,
     onStopGenerating: () -> Unit,
     onAttachImage: (Uri) -> Unit,
     onRemoveImage: (String) -> Unit,
@@ -939,9 +946,10 @@ private fun ComposerPillBar(
     val focusManager = LocalFocusManager.current
     var showAttachMenu by remember { mutableStateOf(false) }
     var pendingCameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingCameraDraftGen by rememberSaveable { mutableStateOf<Long?>(null) }
 
     val imagePicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 4)
+        ActivityResultContracts.PickMultipleVisualMedia(maxItems = ComposerDraft.MAX_ATTACHMENTS)
     ) { uris ->
         uris.forEach(onAttachImage)
     }
@@ -950,8 +958,10 @@ private fun ComposerPillBar(
         ActivityResultContracts.TakePicture()
     ) { success ->
         val uri = pendingCameraUriString?.let { Uri.parse(it) }
+        val capturedGen = pendingCameraDraftGen
         pendingCameraUriString = null
-        if (success && uri != null) {
+        pendingCameraDraftGen = null
+        if (success && uri != null && (capturedGen == null || capturedGen == draftGeneration)) {
             onAttachImage(uri)
         }
     }
@@ -966,9 +976,11 @@ private fun ComposerPillBar(
                 photoFile
             )
             pendingCameraUriString = uri.toString()
+            pendingCameraDraftGen = draftGeneration
             cameraLauncher.launch(uri)
         }.onFailure {
             pendingCameraUriString = null
+            pendingCameraDraftGen = null
         }
     }
 
@@ -977,7 +989,7 @@ private fun ComposerPillBar(
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
-        if (pendingImagePaths.isNotEmpty()) {
+        if (pendingImagePaths.isNotEmpty() || importingImageCount > 0) {
             Row(
                 modifier = Modifier
                     .horizontalScroll(rememberScrollState())
@@ -1010,6 +1022,22 @@ private fun ComposerPillBar(
                         }
                     }
                 }
+                repeat(importingImageCount) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.size(68.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -1031,7 +1059,7 @@ private fun ComposerPillBar(
                             if (isListening) onStopListening()
                             showAttachMenu = true
                         },
-                        enabled = pendingImagePaths.size < 4,
+                        enabled = (pendingImagePaths.size + importingImageCount) < ComposerDraft.MAX_ATTACHMENTS,
                         modifier = Modifier.size(40.dp)
                     ) {
                         Icon(
@@ -1117,7 +1145,7 @@ private fun ComposerPillBar(
                     )
                 }
 
-                val canSend = text.isNotBlank() || pendingImagePaths.isNotEmpty()
+                val canSend = importingImageCount == 0 && (text.isNotBlank() || pendingImagePaths.isNotEmpty())
                 when {
                     isThinking -> {
                         FilledIconButton(
@@ -1135,21 +1163,25 @@ private fun ComposerPillBar(
                             )
                         }
                     }
-                    canSend -> {
+                    canSend || importingImageCount > 0 -> {
                         FilledIconButton(
                             onClick = {
-                                onSendMessage(text)
-                                onTextChange("")
+                                if (onSendMessage(text)) {
+                                    onTextChange("")
+                                }
                             },
+                            enabled = canSend,
                             modifier = Modifier.size(40.dp),
                             colors = IconButtonDefaults.filledIconButtonColors(
                                 containerColor = MaterialTheme.colorScheme.onSurface,
-                                contentColor = MaterialTheme.colorScheme.surface
+                                contentColor = MaterialTheme.colorScheme.surface,
+                                disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         ) {
                             Icon(
                                 Icons.Default.ArrowUpward,
-                                contentDescription = "Send",
+                                contentDescription = if (canSend) "Send" else "Importing image",
                                 modifier = Modifier.size(20.dp)
                             )
                         }

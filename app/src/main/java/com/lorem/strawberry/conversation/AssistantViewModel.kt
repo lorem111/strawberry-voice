@@ -7,13 +7,18 @@ import com.lorem.strawberry.chat.ImageStore
 import com.lorem.strawberry.core.ChatSummary
 import com.lorem.strawberry.network.ConnectivityObserver
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 import javax.inject.Inject
 
 data class AssistantUiState(
@@ -27,6 +32,19 @@ data class AssistantUiState(
     val ttsLatencyMs: Long? = null,
     val followUpSuggestions: List<String> = emptyList()
 )
+
+data class ComposerDraft(
+    val generation: Long = 0L,
+    val imagePaths: List<String> = emptyList(),
+    val importingCount: Int = 0
+) {
+    val totalSlots: Int get() = imagePaths.size + importingCount
+    val canAttachMore: Boolean get() = totalSlots < MAX_ATTACHMENTS
+
+    companion object {
+        const val MAX_ATTACHMENTS = 4
+    }
+}
 
 /**
  * Thin UI adapter: maps the orchestrator's state to AssistantUiState and forwards intents.
@@ -76,9 +94,8 @@ class AssistantViewModel @Inject constructor(
 
     val activeChatId: StateFlow<Long?> = orchestrator.activeChatId
 
-    private val _pendingImagePaths = MutableStateFlow<List<String>>(emptyList())
-    val pendingImagePaths: StateFlow<List<String>> = _pendingImagePaths.asStateFlow()
-    private var inFlightImageImports = 0
+    private val _composerDraft = MutableStateFlow(ComposerDraft())
+    val composerDraft: StateFlow<ComposerDraft> = _composerDraft.asStateFlow()
 
     fun startListening() = orchestrator.startListening()
 
@@ -100,40 +117,135 @@ class AssistantViewModel @Inject constructor(
 
     fun clearActionNotice() = orchestrator.clearActionNotice()
 
-    fun sendMessage(text: String) {
-        orchestrator.sendTextMessage(text, _pendingImagePaths.value)
-        _pendingImagePaths.value = emptyList()
+    /**
+     * Submit the current composer message + attachments.
+     * Returns false without sending if any image import is still in flight or there is nothing to send.
+     */
+    fun sendMessage(text: String): Boolean {
+        var imagesToSend: List<String> = emptyList()
+        var accepted = false
+        _composerDraft.update { current ->
+            imagesToSend = emptyList()
+            accepted = false
+            if (current.importingCount > 0) {
+                current
+            } else if (text.isBlank() && current.imagePaths.isEmpty()) {
+                current
+            } else {
+                imagesToSend = current.imagePaths
+                accepted = true
+                ComposerDraft(generation = current.generation + 1)
+            }
+        }
+        if (!accepted) return false
+        orchestrator.sendTextMessage(text, imagesToSend)
+        return true
     }
 
     fun attachImage(uri: Uri) {
-        if (_pendingImagePaths.value.size + inFlightImageImports >= 4) return
-        inFlightImageImports++
+        var capturedGen = -1L
+        var reserved = false
+        _composerDraft.update { current ->
+            capturedGen = -1L
+            reserved = false
+            if (!current.canAttachMore) {
+                current
+            } else {
+                capturedGen = current.generation
+                reserved = true
+                current.copy(importingCount = current.importingCount + 1)
+            }
+        }
+        if (!reserved) return
+
         viewModelScope.launch {
+            var imported: String? = null
             try {
-                val imported = imageStore.importImage(uri)
-                if (imported != null) {
-                    if (_pendingImagePaths.value.size < 4) {
-                        _pendingImagePaths.value = _pendingImagePaths.value + imported
-                    } else {
-                        runCatching { java.io.File(imported).delete() }
-                    }
+                imported = imageStore.importImage(uri)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                imported = null
+            }
+
+            var shouldDelete = false
+            var showError = false
+            _composerDraft.update { current ->
+                shouldDelete = false
+                showError = false
+                if (current.generation != capturedGen) {
+                    // Draft was reset (chat switched or message sent) while import was in flight.
+                    shouldDelete = imported != null
+                    current
                 } else {
-                    orchestrator.showTransientError("Couldn't attach this image — please try another.")
+                    val nextImporting = (current.importingCount - 1).coerceAtLeast(0)
+                    if (imported != null && current.imagePaths.size < ComposerDraft.MAX_ATTACHMENTS) {
+                        current.copy(
+                            imagePaths = current.imagePaths + imported,
+                            importingCount = nextImporting
+                        )
+                    } else {
+                        shouldDelete = imported != null
+                        showError = imported == null
+                        current.copy(importingCount = nextImporting)
+                    }
                 }
-            } finally {
-                inFlightImageImports = (inFlightImageImports - 1).coerceAtLeast(0)
+            }
+
+            if (shouldDelete && imported != null) {
+                deleteFilesAsync(listOf(imported))
+            }
+            if (showError) {
+                orchestrator.showTransientError("Couldn't attach this image — please try another.")
             }
         }
     }
 
     fun removePendingImage(path: String) {
-        _pendingImagePaths.value = _pendingImagePaths.value - path
-        runCatching { java.io.File(path).delete() }
+        var removed = false
+        _composerDraft.update { current ->
+            removed = path in current.imagePaths
+            if (removed) {
+                current.copy(imagePaths = current.imagePaths - path)
+            } else {
+                current
+            }
+        }
+        if (removed) {
+            deleteFilesAsync(listOf(path))
+        }
     }
 
-    fun newChat() = orchestrator.newChat()
+    fun newChat() {
+        resetDraftAndDeleteAbandonedImages()
+        orchestrator.newChat()
+    }
 
-    fun selectChat(chatId: Long) = orchestrator.selectChat(chatId)
+    fun selectChat(chatId: Long) {
+        resetDraftAndDeleteAbandonedImages()
+        orchestrator.selectChat(chatId)
+    }
 
-    fun deleteChat(chatId: Long) = orchestrator.deleteChat(chatId)
+    fun deleteChat(chatId: Long) {
+        if (activeChatId.value == chatId) {
+            resetDraftAndDeleteAbandonedImages()
+        }
+        orchestrator.deleteChat(chatId)
+    }
+
+    private fun resetDraftAndDeleteAbandonedImages() {
+        var abandoned: List<String> = emptyList()
+        _composerDraft.update { current ->
+            abandoned = current.imagePaths
+            ComposerDraft(generation = current.generation + 1)
+        }
+        deleteFilesAsync(abandoned)
+    }
+
+    private fun deleteFilesAsync(paths: List<String>) {
+        if (paths.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO + NonCancellable) {
+            paths.forEach { path -> runCatching { File(path).delete() } }
+        }
+    }
 }

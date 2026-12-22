@@ -9,6 +9,7 @@ import androidx.room.Insert
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import androidx.room.Transaction
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
@@ -94,6 +95,12 @@ interface ChatDao {
 
     @Insert
     suspend fun insertMessage(message: ChatMessageEntity): Long
+
+    @Transaction
+    suspend fun appendAndTouch(message: ChatMessageEntity, updatedAt: Long) {
+        insertMessage(message)
+        touchChat(message.chatId, updatedAt)
+    }
 
     @Query(
         "DELETE FROM messages WHERE id = (" +

@@ -146,15 +146,17 @@ class CartesiaTokenProvider @Inject constructor(
     }
 
     private suspend fun trySilentSessionRenewal(): String? {
+        val gen = secureStorage.currentAuthGeneration
+        if (!secureStorage.isSignedIn) return null
         val expectedEmail = secureStorage.userEmail?.trim()?.lowercase() ?: return null
         val idToken = GoogleSignInManager(context).silentSignIn().getOrNull() ?: return null
         val authResp = authService.authenticate(idToken).getOrNull() ?: return null
         val respEmail = authResp.user?.email?.trim()?.lowercase()
-        if (respEmail != null && respEmail != expectedEmail) {
-            logger.w(TAG, "Silent renewal returned a different account; aborting")
+        if (respEmail == null || respEmail != expectedEmail) {
+            logger.w(TAG, "Silent renewal returned missing or mismatched account; aborting")
             return null
         }
-        if (!secureStorage.saveAuthResponse(authResp)) return null
+        if (!secureStorage.saveAuthResponse(authResp, expectedGeneration = gen)) return null
         UsageLogger.setUserEmail(authResp.user?.email)
         UsageLogger.setSessionToken(secureStorage.sessionToken)
         return secureStorage.sessionToken

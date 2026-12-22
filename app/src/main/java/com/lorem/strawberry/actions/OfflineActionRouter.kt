@@ -40,21 +40,27 @@ object OfflineActionRouter {
         "previous track" to "previous"
     )
 
+    private fun parseOptionalDurationUnit(raw: String): Long? {
+        if (raw.isEmpty()) return 0L
+        return raw.toLongOrNull()
+    }
+
     fun tryMatch(rawInput: String): VoiceAction? {
         val text = rawInput.trim().trimEnd('.', '!', '?').trim()
         if (text.isBlank()) return null
 
         MEDIA_MAP[text.lowercase()]?.let { return VoiceAction.MediaControl(it) }
 
-        (TIMER_REGEX.matchEntire(text) ?: TIMER_ALT_REGEX.matchEntire(text))?.let { m ->
-            val h = m.groupValues[1].toIntOrNull() ?: 0
-            val min = m.groupValues[2].toIntOrNull() ?: 0
-            val sec = m.groupValues[3].toIntOrNull() ?: 0
-            val totalSec = h * 3600 + min * 60 + sec
-            if (totalSec in 1..86400) {
-                val label = m.groupValues[4].trim().ifBlank { "Strawberry timer" }
-                return VoiceAction.SetTimer(totalSec, label)
-            }
+        for (pattern in listOf(TIMER_ALT_REGEX, TIMER_REGEX)) {
+            val m = pattern.matchEntire(text) ?: continue
+            val h = parseOptionalDurationUnit(m.groupValues[1]) ?: continue
+            val min = parseOptionalDurationUnit(m.groupValues[2]) ?: continue
+            val sec = parseOptionalDurationUnit(m.groupValues[3]) ?: continue
+            if (h > 24L || min > 1440L || sec > 86400L) continue
+            val totalSec = h * 3600L + min * 60L + sec
+            if (totalSec !in 1L..86400L) continue
+            val label = m.groupValues[4].trim().ifBlank { "Strawberry timer" }
+            return VoiceAction.SetTimer(totalSec.toInt(), label)
         }
 
         ALARM_REGEX.matchEntire(text)?.let { m ->

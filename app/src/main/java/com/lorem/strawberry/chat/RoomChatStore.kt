@@ -61,16 +61,16 @@ class RoomChatStore @Inject constructor(
 
     override suspend fun appendMessage(chatId: Long, role: String, text: String, imagePaths: List<String>) {
         val now = System.currentTimeMillis()
-        dao.insertMessage(
-            ChatMessageEntity(
+        dao.appendAndTouch(
+            message = ChatMessageEntity(
                 chatId = chatId,
                 role = role,
                 content = text,
                 imagePath = imagePaths.joinToString("\n").ifEmpty { null },
                 createdAt = now
-            )
+            ),
+            updatedAt = now
         )
-        dao.touchChat(chatId, now)
     }
 
     override suspend fun getHistory(chatId: Long): List<StoredMessage> =

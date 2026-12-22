@@ -76,6 +76,8 @@ class SpeechRecognizerManager @Inject constructor(
     private var activeAttemptLastVoiceAtMs = 0L
     private var noSpeechRunnable: Runnable? = null
     private var silenceTailRunnable: Runnable? = null
+    private var firstPartialTimeoutRunnable: Runnable? = null
+    private var maxCaptureRunnable: Runnable? = null
 
     private val _state = MutableStateFlow<SpeechState>(SpeechState.Idle)
     override val state: StateFlow<SpeechState> = _state.asStateFlow()
@@ -107,6 +109,8 @@ class SpeechRecognizerManager @Inject constructor(
     companion object {
         private const val STARTUP_WATCHDOG_MS = 3_000L
         private const val NO_SPEECH_TIMEOUT_MS = 4_500L
+        private const val FIRST_PARTIAL_TIMEOUT_MS = 8_000L
+        private const val MAX_CAPTURE_MS = 30_000L
         private const val SILENCE_TAIL_FINISH_MS = 1_300L
         private const val END_OF_SPEECH_WATCHDOG_MS = 3_500L
         private const val FINISH_WATCHDOG_MS = 1_500L
@@ -131,12 +135,63 @@ class SpeechRecognizerManager @Inject constructor(
     private fun cancelSessionCallbacks() {
         noSpeechRunnable = null
         silenceTailRunnable = null
+        firstPartialTimeoutRunnable = null
+        maxCaptureRunnable = null
         mainHandler.removeCallbacksAndMessages(sessionToken)
     }
 
     private fun cancelNoSpeechTimer() {
         noSpeechRunnable?.let { mainHandler.removeCallbacks(it) }
         noSpeechRunnable = null
+    }
+
+    private fun cancelFirstPartialTimer() {
+        firstPartialTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        firstPartialTimeoutRunnable = null
+    }
+
+    private fun armFirstPartialTimer(attemptId: Long) {
+        cancelFirstPartialTimer()
+        val r = Runnable {
+            if (attemptId != activeAttemptId) return@Runnable
+            if (activeAttemptFinishing || activeAttemptLastPartial.isNotBlank()) return@Runnable
+            logger.w(
+                TAG,
+                "No partial/final result within ${FIRST_PARTIAL_TIMEOUT_MS}ms after speech onset (attempt=$attemptId) — ending listen cleanly"
+            )
+            activeAttemptId++
+            cancelSessionCallbacks()
+            unmuteBeep()
+            _audioLevel.value = 0f
+            destroyRecognizerLocked()
+            _partialResults.value = ""
+            if (continuousListening && shouldAutoRestart && !lastWasBargeIn && consecutiveSilentRestarts < maxSilentRestarts) {
+                consecutiveSilentRestarts++
+                val backoffMs = 350L * consecutiveSilentRestarts.coerceAtMost(6)
+                postSessionDelayed(backoffMs) {
+                    if (continuousListening && shouldAutoRestart) {
+                        startAttempt(silent = true, bargeIn = lastWasBargeIn, forceRecreate = true)
+                    }
+                }
+            } else if (_state.value is SpeechState.Listening) {
+                _state.value = SpeechState.Idle
+            }
+        }
+        firstPartialTimeoutRunnable = r
+        HandlerCompat.postDelayed(mainHandler, r, sessionToken, FIRST_PARTIAL_TIMEOUT_MS)
+    }
+
+    private fun armMaxCaptureTimer(attemptId: Long) {
+        maxCaptureRunnable?.let { mainHandler.removeCallbacks(it) }
+        maxCaptureRunnable = null
+        val r = Runnable {
+            if (attemptId != activeAttemptId) return@Runnable
+            if (activeAttemptFinishing) return@Runnable
+            logger.w(TAG, "Max capture watchdog (${MAX_CAPTURE_MS}ms) reached (attempt=$attemptId) — finalizing speech")
+            finishListening()
+        }
+        maxCaptureRunnable = r
+        HandlerCompat.postDelayed(mainHandler, r, sessionToken, MAX_CAPTURE_MS)
     }
 
     private fun armNoSpeechTimer(attemptId: Long) {
@@ -201,9 +256,11 @@ class SpeechRecognizerManager @Inject constructor(
             _state.value = SpeechState.Listening
             _partialResults.value = ""
 
-            // End listening promptly if the user stays silent (instead of waiting 10+ seconds)
+            // End listening promptly if the user stays silent (instead of waiting 10+ seconds),
+            // and enforce an upper capture deadline so OEM speech services never hang Listening forever.
             if (!lastWasBargeIn) {
                 armNoSpeechTimer(attemptId)
+                armMaxCaptureTimer(attemptId)
             }
 
             if (didMuteAudio) {
@@ -217,6 +274,9 @@ class SpeechRecognizerManager @Inject constructor(
             activeAttemptSpeechStarted = true
             activeAttemptLastVoiceAtMs = SystemClock.elapsedRealtime()
             cancelNoSpeechTimer()
+            if (activeAttemptLastPartial.isBlank()) {
+                armFirstPartialTimer(attemptId)
+            }
         }
 
         override fun onRmsChanged(rmsdB: Float) {
@@ -425,6 +485,7 @@ class SpeechRecognizerManager @Inject constructor(
                 activeAttemptLastVoiceAtMs = SystemClock.elapsedRealtime()
                 activeAttemptLastPartial = text
                 cancelNoSpeechTimer()
+                cancelFirstPartialTimer()
                 bumpSilenceTailTimer(attemptId)
                 _partialResults.value = text
             }
