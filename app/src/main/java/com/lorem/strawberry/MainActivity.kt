@@ -13,9 +13,12 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalContext
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.lorem.strawberry.audio.CarBluetoothReceiver
 import com.lorem.strawberry.auth.AuthService
 import com.lorem.strawberry.auth.GoogleSignInManager
 import com.lorem.strawberry.auth.GuestProvisionErrorKind
@@ -30,6 +33,8 @@ import com.lorem.strawberry.conversation.ConversationState
 import com.lorem.strawberry.core.ChatStore
 import com.lorem.strawberry.di.EngineRegistry
 import com.lorem.strawberry.memory.MemoryRepository
+import com.lorem.strawberry.notes.VoiceNoteStore
+import com.lorem.strawberry.notes.VoiceNotesScreen
 import com.lorem.strawberry.review.ReviewPromptManager
 import com.lorem.strawberry.settings.AppSettings
 import com.lorem.strawberry.settings.DebugLogScreen
@@ -39,6 +44,7 @@ import com.lorem.strawberry.settings.SettingsScreen
 import com.lorem.strawberry.telemetry.ActivationTelemetry
 import com.lorem.strawberry.telemetry.UsageLogger
 import com.lorem.strawberry.ui.theme.StrawberryTheme
+import com.lorem.strawberry.widget.StrawberryWidgetProvider
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -86,6 +92,9 @@ class MainActivity : ComponentActivity() {
     lateinit var chatStore: ChatStore
 
     @Inject
+    lateinit var voiceNoteStore: VoiceNoteStore
+
+    @Inject
     lateinit var memoryRepository: MemoryRepository
 
     @Inject
@@ -98,6 +107,7 @@ class MainActivity : ComponentActivity() {
     )
 
     private val listenRequestCounter = MutableStateFlow(0)
+    private val voiceNoteRequestCounter = MutableStateFlow(0)
     private val sharedPayloadFlow = MutableStateFlow<SharedPayload?>(null)
     private val isAssistOrShortcutLaunch = MutableStateFlow(false)
     private val entitlementSyncInFlight = AtomicBoolean(false)
@@ -155,17 +165,21 @@ class MainActivity : ComponentActivity() {
 
         if (savedInstanceState == null) {
             extractSharePayload(intent)?.let { sharedPayloadFlow.value = it }
+            trackCarBtNotificationIfPresent(intent)
             activationTelemetry.trackAppFirstOpenIfNeeded(entryPoint = resolveEntryPoint(intent))
         }
 
-        val launchFromAssistOrShortcut = shouldAutoListen(intent)
-        isAssistOrShortcutLaunch.value = launchFromAssistOrShortcut
+        val launchFromVoiceNote = shouldStartVoiceNote(intent)
+        val launchFromAssistOrShortcut = !launchFromVoiceNote && shouldAutoListen(intent)
+        isAssistOrShortcutLaunch.value = launchFromAssistOrShortcut || launchFromVoiceNote
         // Only honor auto-start on fresh launch (not activity recreation after rotation)
         val autoStartListening = savedInstanceState == null && launchFromAssistOrShortcut
+        val autoStartVoiceNote = savedInstanceState == null && launchFromVoiceNote
 
         setContent {
             StrawberryTheme {
                 val listenTrigger by listenRequestCounter.collectAsState()
+                val voiceNoteTrigger by voiceNoteRequestCounter.collectAsState()
                 val sharedPayload by sharedPayloadFlow.collectAsState()
                 val isAssistLaunch by isAssistOrShortcutLaunch.collectAsState()
                 val shouldReview by reviewPromptManager.shouldPromptReview.collectAsState()
@@ -197,11 +211,14 @@ class MainActivity : ComponentActivity() {
                     engineRegistry = engineRegistry,
                     orchestrator = orchestrator,
                     chatStore = chatStore,
+                    voiceNoteStore = voiceNoteStore,
                     memoryRepository = memoryRepository,
                     activationTelemetry = activationTelemetry,
                     appScope = appScope,
                     autoStartListening = autoStartListening,
+                    autoStartVoiceNote = autoStartVoiceNote,
                     listenTrigger = listenTrigger,
+                    voiceNoteTrigger = voiceNoteTrigger,
                     sharedText = sharedPayload?.text,
                     sharedImageUri = sharedPayload?.imageUri,
                     onSharedContentConsumed = { sharedPayloadFlow.value = null }
@@ -214,18 +231,38 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         extractSharePayload(intent)?.let { sharedPayloadFlow.value = it }
-        val fromAssistOrShortcut = shouldAutoListen(intent)
-        isAssistOrShortcutLaunch.value = fromAssistOrShortcut
-        if (fromAssistOrShortcut) {
+        trackCarBtNotificationIfPresent(intent)
+        val fromVoiceNote = shouldStartVoiceNote(intent)
+        val fromAssistOrShortcut = !fromVoiceNote && shouldAutoListen(intent)
+        isAssistOrShortcutLaunch.value = fromAssistOrShortcut || fromVoiceNote
+        if (fromVoiceNote) {
+            voiceNoteRequestCounter.value += 1
+        } else if (fromAssistOrShortcut) {
             listenRequestCounter.value += 1
         }
     }
 
+    private fun trackCarBtNotificationIfPresent(intent: Intent?) {
+        if (intent?.getBooleanExtra(CarBluetoothReceiver.EXTRA_FROM_CAR_BT_NOTIFICATION, false) == true) {
+            val action = intent.getStringExtra(CarBluetoothReceiver.EXTRA_CAR_BT_ACTION)
+                ?: if (shouldStartVoiceNote(intent)) "voice_note" else "talk"
+            activationTelemetry.trackCarBtNotificationTapped(action)
+        }
+    }
+
     private fun resolveEntryPoint(intent: Intent?): String = when {
+        intent?.getBooleanExtra(CarBluetoothReceiver.EXTRA_FROM_CAR_BT_NOTIFICATION, false) == true -> "car_bt"
+        shouldStartVoiceNote(intent) -> "voice_note"
         intent?.action == Intent.ACTION_ASSIST -> "assist"
         intent?.getBooleanExtra("AUTO_START_LISTENING", false) == true -> "shortcut"
         intent?.action == Intent.ACTION_SEND -> "share"
         else -> "launcher"
+    }
+
+    private fun shouldStartVoiceNote(intent: Intent?): Boolean {
+        if (intent == null) return false
+        return intent.getBooleanExtra(StrawberryWidgetProvider.EXTRA_START_VOICE_NOTE, false) ||
+            intent.action == StrawberryWidgetProvider.ACTION_START_VOICE_NOTE
     }
 
     @Suppress("DEPRECATION")
@@ -261,11 +298,14 @@ fun MainNavigation(
     engineRegistry: EngineRegistry,
     orchestrator: ConversationOrchestrator,
     chatStore: ChatStore,
+    voiceNoteStore: VoiceNoteStore,
     memoryRepository: MemoryRepository,
     activationTelemetry: ActivationTelemetry,
     appScope: CoroutineScope,
     autoStartListening: Boolean = false,
+    autoStartVoiceNote: Boolean = false,
     listenTrigger: Int = 0,
+    voiceNoteTrigger: Int = 0,
     sharedText: String? = null,
     sharedImageUri: Uri? = null,
     onSharedContentConsumed: () -> Unit = {}
@@ -310,6 +350,16 @@ fun MainNavigation(
             navController.currentDestination?.route != "assistant"
         ) {
             navController.popBackStack("assistant", inclusive = false)
+        }
+    }
+
+    // If invoked via Widget "Note" button or Car BT "Voice Note" action, open Voice Notes directly into recording
+    LaunchedEffect(autoStartVoiceNote, voiceNoteTrigger) {
+        if (autoStartVoiceNote || voiceNoteTrigger > 0) {
+            orchestrator.stopListening()
+            navController.navigate("notes?record=true") {
+                launchSingleTop = true
+            }
         }
     }
 
@@ -366,9 +416,10 @@ fun MainNavigation(
         UsageLogger.setUserEmail(secureStorage.userEmail)
         UsageLogger.setSessionToken(secureStorage.sessionToken)
 
-        // Idempotent DB v1->v2 upgrade adoption for already signed-in users
+        // Idempotent DB v1->v2/v3 upgrade adoption for already signed-in users
         if (secureStorage.isSignedIn) {
             chatStore.adoptGuestChatsToCurrentOwner()
+            voiceNoteStore.adoptGuestNotesToCurrentOwner()
         }
 
         if (!secureStorage.hasAnyCredentials()) {
@@ -406,6 +457,9 @@ fun MainNavigation(
             AssistantScreen(
                 onNavigateToSettings = { navController.navigate("settings") },
                 onNavigateToSignIn = { navController.navigate("signin") },
+                onNavigateToNotes = { startRecording ->
+                    navController.navigate("notes?record=$startRecording")
+                },
                 isSignedIn = isSignedIn,
                 guestConnecting = guestConnecting,
                 guestError = guestError,
@@ -415,11 +469,33 @@ fun MainNavigation(
                         billingManager.initialize()
                     }
                 },
-                autoStartListening = autoStartListening,
+                autoStartListening = autoStartListening && !autoStartVoiceNote,
+                suppressInitialAutoListen = autoStartVoiceNote,
                 listenTrigger = listenTrigger,
                 sharedText = sharedText,
                 sharedImageUri = sharedImageUri,
                 onSharedContentConsumed = onSharedContentConsumed
+            )
+        }
+        composable(
+            route = "notes?record={record}",
+            arguments = listOf(
+                navArgument("record") {
+                    type = NavType.BoolType
+                    defaultValue = false
+                }
+            )
+        ) { backStackEntry ->
+            val startRecording = backStackEntry.arguments?.getBoolean("record") ?: false
+            VoiceNotesScreen(
+                autoStartRecording = startRecording,
+                recordTrigger = voiceNoteTrigger,
+                onNavigateBack = { navController.popBackStack() },
+                onAskStrawberry = { prompt ->
+                    orchestrator.newChat()
+                    orchestrator.sendTextMessage(prompt)
+                    navController.popBackStack("assistant", inclusive = false)
+                }
             )
         }
         composable("signin") {
@@ -429,6 +505,7 @@ fun MainNavigation(
                     guestError = null
                     scope.launch {
                         chatStore.adoptGuestChatsToCurrentOwner()
+                        voiceNoteStore.adoptGuestNotesToCurrentOwner()
                         if (LlmModelId.isFreeModel(settings.llmModel)) {
                             settingsDataStore.updateLlmModel(LlmModelId.SIGNED_IN_DEFAULT)
                         }
@@ -493,11 +570,17 @@ fun MainNavigation(
                 onUpdateSpeechRate = { scope.launch { settingsDataStore.updateSpeechRate(it) } },
                 onPreviewVoice = { voiceId -> engineRegistry.previewVoice(voiceId) },
                 onStopPreview = { engineRegistry.stopPreview() },
+                onUpdateVoiceFollowUpLoop = { scope.launch { settingsDataStore.updateVoiceFollowUpLoop(it) } },
                 onUpdateContinuousListening = { scope.launch { settingsDataStore.updateContinuousListening(it) } },
                 onUpdateCarMode = { scope.launch { settingsDataStore.updateCarMode(it) } },
+                onUpdateCarBluetoothPrompt = { scope.launch { settingsDataStore.updateCarBluetoothPrompt(it) } },
                 onUpdateGeminiSearch = { scope.launch { settingsDataStore.updateGeminiSearch(it, userInitiated = true) } },
                 onUpdateBargeIn = { scope.launch { settingsDataStore.updateBargeIn(it) } },
                 onUpdateSpeakTypedReplies = { scope.launch { settingsDataStore.updateSpeakTypedReplies(it) } },
+                onPinHomeScreenWidget = {
+                    scope.launch { settingsDataStore.dismissHabitPrompt() }
+                    activationTelemetry.trackWidgetPinned(entryPoint = "settings")
+                },
                 memories = memories,
                 onAddMemory = { fact -> scope.launch { memoryRepository.addMemory(fact) } },
                 onRemoveMemory = { fact -> scope.launch { memoryRepository.removeMemory(fact) } },
@@ -522,6 +605,7 @@ fun MainNavigation(
                             if (res.isSuccess) {
                                 withContext(NonCancellable) {
                                     chatStore.deleteAllChatsForCurrentOwner()
+                                    voiceNoteStore.deleteNotesForCurrentOwner()
                                     memoryRepository.clearAll()
                                     orchestrator.newChat()
                                     GoogleSignInManager(appContext).signOut()

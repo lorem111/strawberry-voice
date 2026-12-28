@@ -162,6 +162,7 @@ class ReviewPromptManager @Inject constructor(
             if (startedFreshSession) {
                 settingsDataStore.recordSessionStart()
             }
+            activationTelemetry.trackAppOpenReturningIfNeeded()
             val stats = settingsDataStore.getReviewStats()
             if (stats.distinctActiveDays >= ReviewEligibilityPolicy.RETURNING_MIN_DAYS) {
                 activationTelemetry.trackSessionReturnedIfNeeded()

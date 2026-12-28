@@ -150,6 +150,15 @@
             </intent-filter>
         </service>
 
+        <!-- Car Bluetooth auto-trigger notification -->
+        <receiver
+            android:name=".audio.CarBluetoothReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
+            </intent-filter>
+        </receiver>
+
     </application>
 
 </manifest>

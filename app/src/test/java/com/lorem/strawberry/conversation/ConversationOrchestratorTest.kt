@@ -1000,4 +1000,66 @@ class ConversationOrchestratorTest {
         assertFalse(loggedMessages.any { it.contains(secretMemory) })
         assertFalse(loggedMessages.any { it.contains(secretReply) })
     }
+
+    @Test
+    fun `voiceFollowUpLoop defaults to true and auto-relistens on voice completion, not when disabled or stopped`() = runTest {
+        assertTrue(AppSettings().voiceFollowUpLoop)
+
+        activeLlm.value = FakeLlm(Result.success(LlmReply("Sure thing.")))
+        val orchestrator = createOrchestrator()
+
+        // 1. Default ON: voice turn completes naturally -> auto-relistens after ~250ms
+        speech.emitResult("hey")
+        runCurrent()
+        tts.finishSpeaking()
+        runCurrent()
+        advanceTimeBy(260)
+        runCurrent()
+        assertEquals(1, speech.silentStartCalls)
+        assertEquals(ConversationState.Listening, orchestrator.state.value)
+
+        // 2. User stops speaking mid-reply -> must NOT auto-relisten
+        speech.emitResult("tell me more")
+        runCurrent()
+        assertEquals(ConversationState.Speaking, orchestrator.state.value)
+        orchestrator.stopSpeaking()
+        runCurrent()
+        advanceTimeBy(400)
+        runCurrent()
+        assertEquals(1, speech.silentStartCalls)
+        assertEquals(ConversationState.Idle, orchestrator.state.value)
+
+        // 3. voiceFollowUpLoop = false (and continuousListening = false) -> stays Idle after voice reply
+        settings.value = AppSettings(voiceFollowUpLoop = false, continuousListening = false)
+        runCurrent()
+        orchestrator.startListening()
+        speech.emitResult("one last question")
+        runCurrent()
+        tts.finishSpeaking()
+        runCurrent()
+        advanceTimeBy(400)
+        runCurrent()
+        assertEquals(1, speech.silentStartCalls)
+        assertEquals(ConversationState.Idle, orchestrator.state.value)
+    }
+
+    @Test
+    fun `external speech consumer and dictation mode never trigger orchestrator turns`() = runTest {
+        val llm = FakeLlm(Result.success(LlmReply("should not be called")))
+        activeLlm.value = llm
+        val orchestrator = createOrchestrator()
+
+        orchestrator.setExternalSpeechConsumerActive(true)
+        speech.startListening(dictationMode = true)
+        speech.emitResult("this is a voice brain dump note")
+        runCurrent()
+
+        assertEquals(0, llm.calls)
+        assertTrue(orchestrator.messages.value.isEmpty())
+        assertEquals(ConversationState.Idle, orchestrator.state.value)
+
+        orchestrator.setExternalSpeechConsumerActive(false)
+        speech.stopListening()
+        runCurrent()
+    }
 }

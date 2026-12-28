@@ -65,7 +65,7 @@ class ConversationOrchestrator(
     private val foreground: ForegroundController,
     private val logger: AppLogger,
     private val systemPrompt: () -> String,
-    private val relistenDelayMs: Long = 300,
+    private val relistenDelayMs: Long = 250,
     private val fallbackTts: StateFlow<TtsEngine?> = MutableStateFlow(null),
     private val actionExecutor: ActionExecutor? = null,
     private val onTurnCompleted: (() -> Unit)? = null,
@@ -274,6 +274,8 @@ class ConversationOrchestrator(
     private var chatSelectionGeneration: Long = 0L
     private var pendingSelectChatId: Long? = null
     private var speechExplicitlyStopped: Boolean = false
+    @Volatile
+    private var externalSpeechConsumerActive: Boolean = false
 
     private inner class SpeakSession(
         var tts: TtsEngine,
@@ -302,6 +304,7 @@ class ConversationOrchestrator(
         }
         scope.launch {
             speech.partialResults.collect { partial ->
+                if (externalSpeechConsumerActive || speech.isDictationMode) return@collect
                 val wordCount = partial.trim().split(Regex("\\s+")).count { it.isNotBlank() }
                 if (wordCount >= 2 &&
                     _state.value is ConversationState.Speaking &&
@@ -317,6 +320,19 @@ class ConversationOrchestrator(
     }
 
     // ---- Public intents -----------------------------------------------------------------
+
+    /**
+     * Suspends conversation speech-state handling while another screen (e.g. Voice Notes dictation)
+     * owns the shared [SpeechInput] instance.
+     */
+    fun setExternalSpeechConsumerActive(active: Boolean) {
+        externalSpeechConsumerActive = active
+        if (active) {
+            speechExplicitlyStopped = true
+            cancelActiveTurn(resetToIdle = true)
+            audioFocus.abandon()
+        }
+    }
 
     fun startListening() {
         logger.d(TAG, "startListening() called, state=${_state.value}")
@@ -519,6 +535,7 @@ class ConversationOrchestrator(
     }
 
     private fun handleSpeechState(speechState: SpeechState) {
+        if (externalSpeechConsumerActive || speech.isDictationMode) return
         when (speechState) {
             is SpeechState.Idle -> {
                 if (_state.value is ConversationState.Listening) {
@@ -538,7 +555,13 @@ class ConversationOrchestrator(
                     return
                 }
                 cancelActiveTurn(resetToIdle = false)
-                submitQuery(speechState.text, imagePaths = emptyList(), speakResponse = true)
+                val shouldFollowUp = settings.value.voiceFollowUpLoop || settings.value.continuousListening
+                submitQuery(
+                    text = speechState.text,
+                    imagePaths = emptyList(),
+                    speakResponse = true,
+                    autoRelisten = shouldFollowUp
+                )
             }
             is SpeechState.Error -> {
                 // Ignore background barge-in recognizer errors while Thinking or Speaking
@@ -773,7 +796,13 @@ class ConversationOrchestrator(
             (session.playbackFailed && _state.value is ConversationState.Thinking)
         if (!isExpectedState) return
 
-        if (!session.autoRelisten) {
+        val followUpEnabled = settings.value.voiceFollowUpLoop || settings.value.continuousListening
+        val shouldRelisten = session.autoRelisten &&
+            !speechExplicitlyStopped &&
+            !externalSpeechConsumerActive &&
+            !speech.isDictationMode &&
+            followUpEnabled
+        if (!shouldRelisten) {
             setState(ConversationState.Idle)
             return
         }
@@ -782,7 +811,9 @@ class ConversationOrchestrator(
         relistenJob?.cancel()
         relistenJob = scope.launch {
             delay(relistenDelayMs)
-            if (_state.value !is ConversationState.Idle) return@launch
+            if (_state.value !is ConversationState.Idle || externalSpeechConsumerActive || speechExplicitlyStopped) {
+                return@launch
+            }
             if (speech.state.value is SpeechState.Listening) {
                 setState(ConversationState.Listening)
             } else {

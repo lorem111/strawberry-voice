@@ -55,6 +55,21 @@ object HabitPromptPolicy {
     }
 }
 
+/**
+ * Pure, unit-testable Day-2+ returning open policy (deduped once per UTC day).
+ */
+object ReturningOpenPolicy {
+    fun shouldEmitReturningOpen(
+        firstOpenDayEpoch: Long?,
+        lastReturningOpenDayEpoch: Long?,
+        todayEpochDay: Long
+    ): Boolean {
+        if (firstOpenDayEpoch == null) return false
+        if (todayEpochDay <= firstOpenDayEpoch) return false
+        return lastReturningOpenDayEpoch != todayEpochDay
+    }
+}
+
 object SettingsMigration : DataMigration<Preferences> {
     override suspend fun shouldMigrate(currentData: Preferences): Boolean =
         (currentData[SETTINGS_VERSION] ?: 0) < CURRENT_SETTINGS_VERSION
@@ -96,8 +111,12 @@ class SettingsDataStore @Inject constructor(
         val TTS_ENGINE = stringPreferencesKey("tts_engine")
         val CARTESIA_VOICE = stringPreferencesKey("cartesia_voice")
         val SPEECH_RATE = floatPreferencesKey("speech_rate")
+        val VOICE_FOLLOW_UP_LOOP = booleanPreferencesKey("voice_follow_up_loop")
         val CONTINUOUS_LISTENING = booleanPreferencesKey("continuous_listening")
         val CAR_MODE = booleanPreferencesKey("car_mode")
+        val CAR_BLUETOOTH_PROMPT = booleanPreferencesKey("car_bluetooth_prompt")
+        val CAR_BT_DEVICE_NAME = stringPreferencesKey("car_bt_device_name")
+        val CAR_BT_LAST_NOTIFY_MS = longPreferencesKey("car_bt_last_notify_ms")
         val GEMINI_SEARCH = booleanPreferencesKey("gemini_search")
         val WEB_SEARCH_USER_OVERRIDDEN = booleanPreferencesKey("web_search_user_overridden")
         val BARGE_IN = booleanPreferencesKey("barge_in")
@@ -114,6 +133,8 @@ class SettingsDataStore @Inject constructor(
         val UTM_CAMPAIGN = stringPreferencesKey("utm_campaign")
         val TELEMETRY_INSTALL_ID = stringPreferencesKey("telemetry_install_id")
         val FIRST_OPEN_SENT = booleanPreferencesKey("telemetry_first_open_sent")
+        val FIRST_OPEN_DAY_EPOCH = longPreferencesKey("telemetry_first_open_day_epoch")
+        val LAST_RETURNING_OPEN_DAY_EPOCH = longPreferencesKey("telemetry_last_returning_open_day_epoch")
         val FIRST_TURN_SENT = booleanPreferencesKey("telemetry_first_turn_sent")
         val LAST_SESSION_RETURNED_DAY_EPOCH = longPreferencesKey("telemetry_last_session_returned_day_epoch")
         val HABIT_PROMPT_DISMISSED = booleanPreferencesKey("habit_prompt_dismissed")
@@ -124,6 +145,7 @@ class SettingsDataStore @Inject constructor(
             if (ex is IOException) emit(emptyPreferences()) else throw ex
         }
         .map { prefs ->
+        val carModeEnabled = prefs[Keys.CAR_MODE] ?: false
         AppSettings(
             openRouterApiKey = prefs[Keys.OPENROUTER_API_KEY] ?: "",
             googleCloudApiKey = prefs[Keys.GOOGLE_CLOUD_API_KEY] ?: "",
@@ -133,8 +155,11 @@ class SettingsDataStore @Inject constructor(
                 .let { if (it == "chirp") TtsEngineId.CARTESIA else it },
             cartesiaVoice = CartesiaVoices.resolveValid(prefs[Keys.CARTESIA_VOICE]),
             speechRate = (prefs[Keys.SPEECH_RATE] ?: 1.0f).coerceIn(0.75f, 1.5f),
+            voiceFollowUpLoop = prefs[Keys.VOICE_FOLLOW_UP_LOOP] ?: true,
             continuousListening = prefs[Keys.CONTINUOUS_LISTENING] ?: false,
-            carMode = prefs[Keys.CAR_MODE] ?: false,
+            carMode = carModeEnabled,
+            carBluetoothPrompt = prefs[Keys.CAR_BLUETOOTH_PROMPT] ?: carModeEnabled,
+            carBluetoothDeviceName = prefs[Keys.CAR_BT_DEVICE_NAME] ?: "",
             geminiSearch = prefs[Keys.GEMINI_SEARCH] ?: false,
             webSearchUserOverridden = prefs[Keys.WEB_SEARCH_USER_OVERRIDDEN] ?: false,
             bargeIn = prefs[Keys.BARGE_IN] ?: false,
@@ -229,6 +254,12 @@ class SettingsDataStore @Inject constructor(
         }
     }
 
+    suspend fun updateVoiceFollowUpLoop(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.VOICE_FOLLOW_UP_LOOP] = enabled
+        }
+    }
+
     suspend fun updateContinuousListening(enabled: Boolean) {
         context.dataStore.edit { prefs ->
             prefs[Keys.CONTINUOUS_LISTENING] = enabled
@@ -238,6 +269,36 @@ class SettingsDataStore @Inject constructor(
     suspend fun updateCarMode(enabled: Boolean) {
         context.dataStore.edit { prefs ->
             prefs[Keys.CAR_MODE] = enabled
+        }
+    }
+
+    suspend fun updateCarBluetoothPrompt(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.CAR_BLUETOOTH_PROMPT] = enabled
+        }
+    }
+
+    data class CarBluetoothPromptState(
+        val enabled: Boolean,
+        val savedDeviceName: String,
+        val lastNotifyMs: Long
+    )
+
+    suspend fun getCarBluetoothPromptState(): CarBluetoothPromptState {
+        val prefs = context.dataStore.data
+            .catch { ex -> if (ex is IOException) emit(emptyPreferences()) else throw ex }
+            .first()
+        val carMode = prefs[Keys.CAR_MODE] ?: false
+        return CarBluetoothPromptState(
+            enabled = prefs[Keys.CAR_BLUETOOTH_PROMPT] ?: carMode,
+            savedDeviceName = prefs[Keys.CAR_BT_DEVICE_NAME] ?: "",
+            lastNotifyMs = prefs[Keys.CAR_BT_LAST_NOTIFY_MS] ?: 0L
+        )
+    }
+
+    suspend fun recordCarBluetoothPromptShown(nowMs: Long = System.currentTimeMillis()) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.CAR_BT_LAST_NOTIFY_MS] = nowMs
         }
     }
 
@@ -360,11 +421,41 @@ class SettingsDataStore @Inject constructor(
         return resolved
     }
 
-    suspend fun markFirstOpenSentIfNeeded(): Boolean {
+    suspend fun markFirstOpenSentIfNeeded(
+        todayEpochDay: Long = java.time.LocalDate.now(java.time.ZoneOffset.UTC).toEpochDay()
+    ): Boolean {
         var shouldSend = false
         context.dataStore.edit { prefs ->
+            if (prefs[Keys.FIRST_OPEN_DAY_EPOCH] == null) {
+                prefs[Keys.FIRST_OPEN_DAY_EPOCH] = todayEpochDay
+            }
             if (prefs[Keys.FIRST_OPEN_SENT] != true) {
                 prefs[Keys.FIRST_OPEN_SENT] = true
+                shouldSend = true
+            }
+        }
+        return shouldSend
+    }
+
+    suspend fun markReturningOpenIfNeeded(
+        todayEpochDay: Long = java.time.LocalDate.now(java.time.ZoneOffset.UTC).toEpochDay()
+    ): Boolean {
+        var shouldSend = false
+        context.dataStore.edit { prefs ->
+            var firstOpenDay = prefs[Keys.FIRST_OPEN_DAY_EPOCH]
+            if (firstOpenDay == null) {
+                // Backfill for upgraded v2.0.x installs that already had prior active days
+                val lastActive = prefs[Keys.LAST_ACTIVE_DAY_EPOCH]
+                firstOpenDay = if (prefs[Keys.FIRST_OPEN_SENT] == true && lastActive != null && lastActive < todayEpochDay) {
+                    lastActive
+                } else {
+                    todayEpochDay
+                }
+                prefs[Keys.FIRST_OPEN_DAY_EPOCH] = firstOpenDay
+            }
+            val lastReturningDay = prefs[Keys.LAST_RETURNING_OPEN_DAY_EPOCH]
+            if (ReturningOpenPolicy.shouldEmitReturningOpen(firstOpenDay, lastReturningDay, todayEpochDay)) {
+                prefs[Keys.LAST_RETURNING_OPEN_DAY_EPOCH] = todayEpochDay
                 shouldSend = true
             }
         }

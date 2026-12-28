@@ -2,11 +2,9 @@ package com.lorem.strawberry.conversation
 
 import android.Manifest
 import android.app.Activity
-import android.app.role.RoleManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -42,7 +40,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
@@ -89,6 +89,7 @@ import com.lorem.strawberry.core.ChatSummary
 import com.lorem.strawberry.ui.components.MarkdownText
 import com.lorem.strawberry.ui.components.VoiceButtonBars
 import com.lorem.strawberry.ui.components.VoiceWaveform
+import com.lorem.strawberry.widget.WidgetPinHelper
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -99,17 +100,26 @@ private val STARTER_PROMPTS = listOf(
     "Help me plan my afternoon"
 )
 
+internal fun contextualTimeOfDayPrompt(hourOfDay: Int = java.time.LocalTime.now().hour): String = when (hourOfDay) {
+    in 5..11 -> "Plan my morning priorities"
+    in 12..16 -> "Help me focus this afternoon"
+    in 17..21 -> "Unwind and recap my day"
+    else -> "Brainstorm a quick idea"
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AssistantScreen(
     onNavigateToSettings: () -> Unit,
     onNavigateToSignIn: () -> Unit,
+    onNavigateToNotes: (startRecording: Boolean) -> Unit = {},
     isSignedIn: Boolean = false,
     guestConnecting: Boolean = false,
     guestError: String? = null,
     onRetryGuestProvisioning: () -> Unit = {},
     onConnectivityRestored: () -> Unit = {},
     autoStartListening: Boolean = false,
+    suppressInitialAutoListen: Boolean = false,
     listenTrigger: Int = 0,
     sharedText: String? = null,
     sharedImageUri: Uri? = null,
@@ -119,6 +129,7 @@ fun AssistantScreen(
     val uiState by viewModel.uiState.collectAsState()
     val audioLevel by viewModel.audioLevel.collectAsState()
     val chats by viewModel.chats.collectAsState()
+    val voiceNotes by viewModel.voiceNotes.collectAsState()
     val activeChatId by viewModel.activeChatId.collectAsState()
     val composerDraft by viewModel.composerDraft.collectAsState()
     val isOnline by viewModel.isOnline.collectAsState()
@@ -144,23 +155,15 @@ fun AssistantScreen(
         Manifest.permission.RECORD_AUDIO
     ) == PackageManager.PERMISSION_GRANTED
 
-    fun checkIsDefaultAssistant(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
-        return runCatching {
-            val roleManager = context.getSystemService(RoleManager::class.java)
-            roleManager?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
-        }.getOrDefault(false)
-    }
-
     var hasPermission by remember { mutableStateOf(checkMicPermission()) }
-    var isDefaultAssistant by remember { mutableStateOf(checkIsDefaultAssistant()) }
+    var hasPinnedWidget by remember { mutableStateOf(WidgetPinHelper.hasPinnedWidgets(context)) }
 
-    // Re-check mic permission and default assistant role whenever the user returns from Android Settings
+    // Re-check mic permission and widget pin state whenever the user returns
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasPermission = checkMicPermission()
-                isDefaultAssistant = checkIsDefaultAssistant()
+                hasPinnedWidget = WidgetPinHelper.hasPinnedWidgets(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -238,8 +241,8 @@ fun AssistantScreen(
     }
 
     // Auto-start listening once on fresh launch when empty (or explicit voice launch)
-    LaunchedEffect(hasPermission, autoStartListening) {
-        if (hasPermission && !didInitialAutoListen && sharedText == null && sharedImageUri == null) {
+    LaunchedEffect(hasPermission, autoStartListening, suppressInitialAutoListen) {
+        if (hasPermission && !didInitialAutoListen && !suppressInitialAutoListen && sharedText == null && sharedImageUri == null) {
             if (autoStartListening || (!uiState.isListening && uiState.messages.isEmpty())) {
                 didInitialAutoListen = true
                 viewModel.startListening()
@@ -298,12 +301,17 @@ fun AssistantScreen(
         drawerContent = {
             ChatDrawer(
                 chats = chats,
+                voiceNotesCount = voiceNotes.size,
                 activeChatId = activeChatId,
                 canExport = uiState.messages.any { !it.isLoading && !it.isStreaming },
                 onNewChat = {
                     composerText = ""
                     viewModel.newChat()
                     scope.launch { drawerState.close() }
+                },
+                onOpenVoiceNotes = {
+                    scope.launch { drawerState.close() }
+                    onNavigateToNotes(false)
                 },
                 onSelectChat = {
                     composerText = ""
@@ -333,6 +341,10 @@ fun AssistantScreen(
                         focusManager.clearFocus()
                         keyboard?.hide()
                         scope.launch { drawerState.open() }
+                    },
+                    onOpenNotes = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onNavigateToNotes(false)
                     },
                     onNewChat = {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -453,9 +465,20 @@ fun AssistantScreen(
                 MessagesList(
                     messages = uiState.messages,
                     activeChatId = activeChatId,
+                    latestChat = chats.firstOrNull(),
+                    voiceNotesCount = voiceNotes.size,
                     onSelectPrompt = {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         viewModel.sendMessage(it)
+                    },
+                    onContinueChat = { chatId ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        composerText = ""
+                        viewModel.selectChat(chatId)
+                    },
+                    onOpenVoiceNotes = { startRecording ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onNavigateToNotes(startRecording)
                     },
                     onSpeakMessage = {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -601,23 +624,23 @@ fun AssistantScreen(
                 }
 
                 // Low-profile habit prompt pill for returning users (6+ turns across 2+ sessions,
-                // hidden if already default assistant, on empty chat, or while active)
+                // hidden if widget already pinned, on empty chat, or while active)
                 AnimatedVisibility(
                     visible = showHabitPrompt &&
-                        !isDefaultAssistant &&
+                        !hasPinnedWidget &&
                         uiState.messages.isNotEmpty() &&
                         !uiState.isThinking &&
                         !uiState.isListening &&
                         !uiState.isSpeaking
                 ) {
                     HabitPromptCard(
-                        onSetup = {
+                        onPinWidget = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            viewModel.onHabitPromptSetupTapped()
-                            try {
-                                context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
-                            } catch (_: Exception) {
-                                runCatching { context.startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                            val requested = WidgetPinHelper.requestPinWidget(context) {
+                                viewModel.onHabitPromptWidgetPinned()
+                            }
+                            if (!requested) {
+                                viewModel.onHabitPromptDismissed()
                             }
                         },
                         onDismiss = { viewModel.onHabitPromptDismissed() }
@@ -723,7 +746,7 @@ fun AssistantScreen(
 
 @Composable
 private fun HabitPromptCard(
-    onSetup: () -> Unit,
+    onPinWidget: () -> Unit,
     onDismiss: () -> Unit
 ) {
     Surface(
@@ -742,7 +765,7 @@ private fun HabitPromptCard(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
-                text = "Make Strawberry your power-button assistant",
+                text = "Add Strawberry to your Home screen",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -750,12 +773,12 @@ private fun HabitPromptCard(
                 modifier = Modifier.weight(1f)
             )
             TextButton(
-                onClick = onSetup,
+                onClick = onPinWidget,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                 modifier = Modifier.height(28.dp)
             ) {
                 Text(
-                    text = "Set up",
+                    text = "Pin widget",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -778,6 +801,7 @@ private fun HabitPromptCard(
 @Composable
 private fun FloatingPillTopBar(
     onOpenDrawer: () -> Unit,
+    onOpenNotes: () -> Unit,
     onNewChat: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -831,25 +855,36 @@ private fun FloatingPillTopBar(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(
+                    onClick = onOpenNotes,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        Icons.Default.EditNote,
+                        contentDescription = "Voice Notes",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(
                     onClick = onNewChat,
-                    modifier = Modifier.size(42.dp)
+                    modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
                         Icons.Default.Edit,
                         contentDescription = "New chat",
                         tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(19.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                 }
                 IconButton(
                     onClick = onOpenSettings,
-                    modifier = Modifier.size(42.dp)
+                    modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
                         Icons.Default.Settings,
                         contentDescription = "Settings",
                         tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(19.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
@@ -860,9 +895,11 @@ private fun FloatingPillTopBar(
 @Composable
 private fun ChatDrawer(
     chats: List<ChatSummary>,
+    voiceNotesCount: Int,
     activeChatId: Long?,
     canExport: Boolean,
     onNewChat: () -> Unit,
+    onOpenVoiceNotes: () -> Unit,
     onSelectChat: (Long) -> Unit,
     onDeleteChat: (Long) -> Unit,
     onExportChat: () -> Unit
@@ -957,6 +994,24 @@ private fun ChatDrawer(
             selected = false,
             colors = drawerItemColors,
             onClick = onNewChat,
+            modifier = Modifier.padding(horizontal = 12.dp)
+        )
+
+        NavigationDrawerItem(
+            label = { Text("Voice Notes") },
+            icon = { Icon(Icons.Default.EditNote, contentDescription = null) },
+            badge = if (voiceNotesCount > 0) {
+                {
+                    Text(
+                        text = "$voiceNotesCount",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            } else null,
+            selected = false,
+            colors = drawerItemColors,
+            onClick = onOpenVoiceNotes,
             modifier = Modifier.padding(horizontal = 12.dp)
         )
 
@@ -1339,7 +1394,11 @@ private fun ComposerPillBar(
 fun MessagesList(
     messages: List<Message>,
     activeChatId: Long? = null,
+    latestChat: ChatSummary? = null,
+    voiceNotesCount: Int = 0,
     onSelectPrompt: (String) -> Unit = {},
+    onContinueChat: (Long) -> Unit = {},
+    onOpenVoiceNotes: (startRecording: Boolean) -> Unit = {},
     onSpeakMessage: (String) -> Unit = {},
     onRegenerate: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -1368,6 +1427,9 @@ fun MessagesList(
     }
 
     if (messages.isEmpty()) {
+        val isReturningHome = latestChat != null || voiceNotesCount > 0
+        val timeOfDayPrompt = remember { contextualTimeOfDayPrompt() }
+
         Column(
             modifier = modifier
                 .fillMaxSize()
@@ -1395,15 +1457,96 @@ fun MessagesList(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                STARTER_PROMPTS.forEach { prompt ->
+                if (!isReturningHome) {
+                    STARTER_PROMPTS.forEach { prompt ->
+                        Surface(
+                            onClick = { onSelectPrompt(prompt) },
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Text(
+                                text = prompt,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+                } else {
+                    if (latestChat != null) {
+                        Surface(
+                            onClick = { onContinueChat(latestChat.id) },
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Text(
+                                text = "Continue: ${latestChat.title}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                            )
+                        }
+                    } else {
+                        Surface(
+                            onClick = { onOpenVoiceNotes(false) },
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Text(
+                                text = "Voice notes ($voiceNotesCount)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+
                     Surface(
-                        onClick = { onSelectPrompt(prompt) },
+                        onClick = { onOpenVoiceNotes(true) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Mic,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Quick voice note",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+
+                    Surface(
+                        onClick = { onSelectPrompt(timeOfDayPrompt) },
                         shape = RoundedCornerShape(999.dp),
                         color = MaterialTheme.colorScheme.surfaceContainer,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                     ) {
                         Text(
-                            text = prompt,
+                            text = timeOfDayPrompt,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                             textAlign = TextAlign.Center,

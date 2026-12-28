@@ -6,26 +6,55 @@
     android:background="@drawable/widget_pill_bg"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingStart="18dp"
-    android:paddingEnd="14dp"
-    android:paddingTop="10dp"
-    android:paddingBottom="10dp">
+    android:paddingStart="14dp"
+    android:paddingEnd="10dp"
+    android:paddingTop="8dp"
+    android:paddingBottom="8dp">
+
+    <LinearLayout
+        android:id="@+id/widget_ask_area"
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="1"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingEnd="8dp">
+
+        <ImageView
+            android:layout_width="22dp"
+            android:layout_height="22dp"
+            android:layout_marginEnd="8dp"
+            android:contentDescription="Ask Strawberry"
+            android:src="@drawable/ic_mic_coral" />
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="Ask Strawberry"
+            android:textColor="#FFF3F3F5"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+    </LinearLayout>
 
     <TextView
-        android:layout_width="0dp"
+        android:id="@+id/widget_note_btn"
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_weight="1"
-        android:ellipsize="end"
+        android:background="@drawable/widget_note_btn_bg"
+        android:contentDescription="Voice Note"
+        android:gravity="center"
         android:maxLines="1"
-        android:text="Ask Strawberry"
-        android:textColor="#FFF3F3F5"
-        android:textSize="15sp"
+        android:paddingStart="12dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="12dp"
+        android:paddingBottom="6dp"
+        android:text="Note"
+        android:textColor="#FFFFDAD6"
+        android:textSize="13sp"
         android:textStyle="bold" />
-
-    <ImageView
-        android:layout_width="26dp"
-        android:layout_height="26dp"
-        android:contentDescription="Ask Strawberry"
-        android:src="@drawable/ic_mic_coral" />
 
 </LinearLayout>

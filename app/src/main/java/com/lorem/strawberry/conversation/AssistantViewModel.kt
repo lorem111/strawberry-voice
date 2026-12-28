@@ -4,8 +4,10 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lorem.strawberry.chat.ImageStore
+import com.lorem.strawberry.chat.VoiceNoteEntity
 import com.lorem.strawberry.core.ChatSummary
 import com.lorem.strawberry.network.ConnectivityObserver
+import com.lorem.strawberry.notes.VoiceNoteStore
 import com.lorem.strawberry.settings.SettingsDataStore
 import com.lorem.strawberry.telemetry.ActivationTelemetry
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -57,6 +59,7 @@ data class ComposerDraft(
 class AssistantViewModel @Inject constructor(
     private val orchestrator: ConversationOrchestrator,
     private val imageStore: ImageStore,
+    private val voiceNoteStore: VoiceNoteStore,
     private val settingsDataStore: SettingsDataStore,
     private val activationTelemetry: ActivationTelemetry,
     connectivityObserver: ConnectivityObserver
@@ -99,6 +102,9 @@ class AssistantViewModel @Inject constructor(
     val chats: StateFlow<List<ChatSummary>> = orchestrator.chats
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    val voiceNotes: StateFlow<List<VoiceNoteEntity>> = voiceNoteStore.notes
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
     val activeChatId: StateFlow<Long?> = orchestrator.activeChatId
 
     private val _composerDraft = MutableStateFlow(ComposerDraft())
@@ -132,9 +138,9 @@ class AssistantViewModel @Inject constructor(
         viewModelScope.launch { settingsDataStore.dismissHabitPrompt() }
     }
 
-    fun onHabitPromptSetupTapped() {
+    fun onHabitPromptWidgetPinned() {
         viewModelScope.launch { settingsDataStore.dismissHabitPrompt() }
-        activationTelemetry.trackShortcutSetupCompleted(entryPoint = "habit_banner")
+        activationTelemetry.trackWidgetPinned(entryPoint = "habit_banner")
     }
 
     /**

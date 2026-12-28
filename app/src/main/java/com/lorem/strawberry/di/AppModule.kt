@@ -13,6 +13,7 @@ import com.lorem.strawberry.chat.ChatDao
 import com.lorem.strawberry.chat.ChatDatabase
 import com.lorem.strawberry.chat.ImageStore
 import com.lorem.strawberry.chat.RoomChatStore
+import com.lorem.strawberry.chat.VoiceNoteDao
 import com.lorem.strawberry.conversation.ConversationOrchestrator
 import com.lorem.strawberry.conversation.ConversationServiceController
 import com.lorem.strawberry.core.AndroidAppLogger
@@ -88,11 +89,14 @@ object AppModule {
     @Singleton
     fun provideChatDatabase(@ApplicationContext context: Context): ChatDatabase =
         Room.databaseBuilder(context, ChatDatabase::class.java, "chats.db")
-            .addMigrations(ChatDatabase.MIGRATION_1_2)
+            .addMigrations(ChatDatabase.MIGRATION_1_2, ChatDatabase.MIGRATION_2_3)
             .build()
 
     @Provides
     fun provideChatDao(db: ChatDatabase): ChatDao = db.chatDao()
+
+    @Provides
+    fun provideVoiceNoteDao(db: ChatDatabase): VoiceNoteDao = db.voiceNoteDao()
 
     @Provides
     @Singleton

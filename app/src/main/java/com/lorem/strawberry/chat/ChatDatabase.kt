@@ -10,6 +10,7 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
+import androidx.room.Update
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
@@ -110,19 +111,76 @@ interface ChatDao {
     suspend fun deleteLastAssistantMessage(chatId: Long)
 }
 
+@Entity(
+    tableName = "voice_notes",
+    indices = [Index("ownerId")]
+)
+data class VoiceNoteEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val ownerId: String = ChatEntity.OWNER_GUEST,
+    val title: String,
+    val transcript: String,
+    val aiSummary: String? = null,
+    val durationMs: Long = 0L,
+    val createdAt: Long,
+    val updatedAt: Long
+)
+
+@Dao
+interface VoiceNoteDao {
+    @Query("SELECT * FROM voice_notes WHERE ownerId = :ownerId ORDER BY updatedAt DESC")
+    fun notesForOwner(ownerId: String): Flow<List<VoiceNoteEntity>>
+
+    @Query("SELECT * FROM voice_notes WHERE id = :noteId LIMIT 1")
+    suspend fun getNote(noteId: Long): VoiceNoteEntity?
+
+    @Insert
+    suspend fun insertNote(note: VoiceNoteEntity): Long
+
+    @Update
+    suspend fun updateNote(note: VoiceNoteEntity)
+
+    @Query("DELETE FROM voice_notes WHERE id = :noteId")
+    suspend fun deleteNote(noteId: Long)
+
+    @Query("UPDATE voice_notes SET ownerId = :newOwnerId WHERE ownerId = :fromOwnerId")
+    suspend fun reassignOwner(fromOwnerId: String, newOwnerId: String)
+
+    @Query("DELETE FROM voice_notes WHERE ownerId = :ownerId")
+    suspend fun deleteNotesForOwner(ownerId: String)
+}
+
 @Database(
-    entities = [ChatEntity::class, ChatMessageEntity::class],
-    version = 2,
+    entities = [ChatEntity::class, ChatMessageEntity::class, VoiceNoteEntity::class],
+    version = 3,
     exportSchema = false
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun chatDao(): ChatDao
+    abstract fun voiceNoteDao(): VoiceNoteDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE chats ADD COLUMN ownerId TEXT NOT NULL DEFAULT 'guest'")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_chats_ownerId ON chats(ownerId)")
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `voice_notes` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`ownerId` TEXT NOT NULL, " +
+                        "`title` TEXT NOT NULL, " +
+                        "`transcript` TEXT NOT NULL, " +
+                        "`aiSummary` TEXT, " +
+                        "`durationMs` INTEGER NOT NULL, " +
+                        "`createdAt` INTEGER NOT NULL, " +
+                        "`updatedAt` INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_voice_notes_ownerId` ON `voice_notes` (`ownerId`)")
             }
         }
     }

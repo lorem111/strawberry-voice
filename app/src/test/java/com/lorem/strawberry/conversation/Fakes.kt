@@ -23,23 +23,32 @@ class FakeSpeechInput : SpeechInput {
     override val partialResults = MutableStateFlow("")
     override val audioLevel = MutableStateFlow(0f)
     override var continuousListening: Boolean = false
+    private var _isDictationMode: Boolean = false
+    override val isDictationMode: Boolean
+        get() = _isDictationMode
 
     var startCalls = 0
     var silentStartCalls = 0
     var stopCalls = 0
+    var lastDictationMode = false
 
-    override fun startListening() {
+    override fun startListening(dictationMode: Boolean) {
         startCalls++
+        lastDictationMode = dictationMode
+        _isDictationMode = dictationMode
         stateFlow.value = SpeechState.Listening
     }
 
-    override fun startListeningSilent() {
+    override fun startListeningSilent(dictationMode: Boolean) {
         silentStartCalls++
+        lastDictationMode = dictationMode
+        _isDictationMode = dictationMode
         stateFlow.value = SpeechState.Listening
     }
 
     override fun stopListening() {
         stopCalls++
+        _isDictationMode = false
     }
 
     override fun resetState() {

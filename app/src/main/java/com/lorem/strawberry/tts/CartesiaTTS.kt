@@ -219,23 +219,22 @@ class CartesiaTTS(
 
                 // Fast path: if sentence was prefetched while previous sentence played, write straight to AudioTrack!
                 val prefetchedBytes = existingPrefetch?.await()
-                val streamed = if (prefetchedBytes != null && prefetchedBytes.size >= 4) {
-                    val ok = writePcmBytes(prefetchedBytes, startTime)
-                    if (!ok) {
+                val firstChunkMs: Long? = if (prefetchedBytes != null && prefetchedBytes.size >= 4) {
+                    val ttfb = writePcmBytes(prefetchedBytes, startTime)
+                    if (ttfb == null) {
                         coroutineContext.ensureActive()
                         releaseTrack()
                         _state.value = TtsState.Error("Voice playback unavailable")
                     }
-                    ok
+                    ttfb
                 } else {
                     streamAudio(text, voiceId, startTime)
                 }
 
-                if (streamed) {
-                    val durationMs = System.currentTimeMillis() - startTime
+                if (firstChunkMs != null) {
                     UsageLogger.logTtsUsage(
                         engine = "cartesia",
-                        durationMs = durationMs,
+                        durationMs = firstChunkMs.coerceAtLeast(0L),
                         textLength = text.length
                     )
                     if (sessionMode) {
@@ -315,12 +314,12 @@ class CartesiaTTS(
         return attempt to (if (attempt == Attempt.STREAMED) out.toByteArray() else null)
     }
 
-    private suspend fun writePcmBytes(bytes: ByteArray, startTime: Long): Boolean {
+    private suspend fun writePcmBytes(bytes: ByteArray, startTime: Long): Long? {
         val trackGen = ensureAudioTrack()
-        val latency = System.currentTimeMillis() - startTime
-        _state.value = TtsState.Speaking(latencyMs = latency)
+        val firstChunkMs = (System.currentTimeMillis() - startTime).coerceAtLeast(0L)
+        _state.value = TtsState.Speaking(latencyMs = firstChunkMs)
         val usable = (bytes.size / 4) * 4
-        if (usable <= 0) return false
+        if (usable <= 0) return null
         val chunkBytes = 8192
         var offset = 0
         while (offset < usable) {
@@ -335,11 +334,11 @@ class CartesiaTTS(
             val written = writeFloatsSafe(trackGen, floatBuffer, floatCount)
             if (written < 0) {
                 logger.w(TAG, "AudioTrack write failed (prefetched): code=$written")
-                return false
+                return null
             }
             offset += len
         }
-        return true
+        return firstChunkMs
     }
 
     private suspend fun writeFloatsSafe(
@@ -367,31 +366,38 @@ class CartesiaTTS(
         return floatCount
     }
 
-    private suspend fun streamAudio(text: String, voiceId: String, startTime: Long): Boolean {
+    private suspend fun streamAudio(text: String, voiceId: String, startTime: Long): Long? {
         var token = tokenProvider(null)
         if (token == null) {
             logger.e(TAG, "No Cartesia token available (not signed in or over quota)")
             releaseTrack()
             _state.value = TtsState.Error("HD voice unavailable — switching to device voice")
-            return false
+            return null
         }
 
-        var outcome = streamOnce(text, voiceId, startTime, token)
+        var (outcome, firstChunkMs) = streamOnce(text, voiceId, startTime, token)
         if (outcome == Attempt.UNAUTHORIZED) {
             logger.d(TAG, "Cartesia 401 — refreshing token and retrying once")
             token = tokenProvider(token)
-            outcome = if (token == null) Attempt.FAILED
-            else streamOnce(text, voiceId, startTime, token)
+            if (token == null) {
+                outcome = Attempt.FAILED
+                firstChunkMs = null
+            } else {
+                val retryStart = System.currentTimeMillis()
+                val retryResult = streamOnce(text, voiceId, retryStart, token)
+                outcome = retryResult.first
+                firstChunkMs = retryResult.second
+            }
         }
 
-        if (outcome != Attempt.STREAMED) {
+        if (outcome != Attempt.STREAMED || firstChunkMs == null) {
             releaseTrack()
             if (_state.value !is TtsState.Error) {
                 _state.value = TtsState.Error("Voice playback unavailable")
             }
-            return false
+            return null
         }
-        return true
+        return firstChunkMs
     }
 
     private fun HttpRequestBuilder.applyRequest(text: String, voiceId: String, token: String) {
@@ -415,8 +421,8 @@ class CartesiaTTS(
         )
     }
 
-    private suspend fun streamOnce(text: String, voiceId: String, startTime: Long, token: String): Attempt {
-        var firstChunkReceived = false
+    private suspend fun streamOnce(text: String, voiceId: String, startTime: Long, token: String): Pair<Attempt, Long?> {
+        var firstChunkMs: Long? = null
         var totalBytesWritten = 0
         var result = Attempt.STREAMED
 
@@ -446,10 +452,10 @@ class CartesiaTTS(
                     coroutineContext.ensureActive()
                     val bytesRead = channel.readAvailable(buffer)
                     if (bytesRead > 0) {
-                        if (!firstChunkReceived) {
-                            firstChunkReceived = true
+                        if (firstChunkMs == null) {
                             trackGen = ensureAudioTrack()
-                            val latency = System.currentTimeMillis() - startTime
+                            val latency = (System.currentTimeMillis() - startTime).coerceAtLeast(0L)
+                            firstChunkMs = latency
                             _state.value = TtsState.Speaking(latencyMs = latency)
                             val voiceAlias = CartesiaVoices.displayName(voiceId) ?: voiceId.take(8)
                             val appliedRate = speechRate.coerceIn(0.6f, 1.5f)
@@ -505,7 +511,7 @@ class CartesiaTTS(
             }
         }
 
-        return result
+        return result to firstChunkMs
     }
 
     private fun ensureAudioTrack(): Long = synchronized(trackLock) {

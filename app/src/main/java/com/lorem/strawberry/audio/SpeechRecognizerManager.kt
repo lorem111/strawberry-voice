@@ -48,6 +48,11 @@ class SpeechRecognizerManager @Inject constructor(
     private val maxSilentRestarts = 15
     private var lastWasSilent = false
     private var lastWasBargeIn = false
+    @Volatile
+    private var lastDictationMode = false
+
+    override val isDictationMode: Boolean
+        get() = lastDictationMode
 
     // Locale fallback & API 33+ recognition support cache
     @Volatile
@@ -110,9 +115,12 @@ class SpeechRecognizerManager @Inject constructor(
     companion object {
         private const val STARTUP_WATCHDOG_MS = 3_000L
         private const val NO_SPEECH_TIMEOUT_MS = 4_500L
+        private const val DICTATION_NO_SPEECH_TIMEOUT_MS = 12_000L
         private const val FIRST_PARTIAL_TIMEOUT_MS = 8_000L
         private const val MAX_CAPTURE_MS = 30_000L
+        private const val DICTATION_MAX_CAPTURE_MS = 120_000L
         private const val SILENCE_TAIL_FINISH_MS = 1_300L
+        private const val DICTATION_SILENCE_TAIL_FINISH_MS = 3_500L
         private const val END_OF_SPEECH_WATCHDOG_MS = 3_500L
         private const val FINISH_WATCHDOG_MS = 1_500L
         private const val DESTROY_COOLDOWN_MS = 60L
@@ -185,28 +193,30 @@ class SpeechRecognizerManager @Inject constructor(
     private fun armMaxCaptureTimer(attemptId: Long) {
         maxCaptureRunnable?.let { mainHandler.removeCallbacks(it) }
         maxCaptureRunnable = null
+        val maxCaptureMs = if (lastDictationMode) DICTATION_MAX_CAPTURE_MS else MAX_CAPTURE_MS
         val r = Runnable {
             if (attemptId != activeAttemptId) return@Runnable
             if (activeAttemptFinishing) return@Runnable
-            logger.w(TAG, "Max capture watchdog (${MAX_CAPTURE_MS}ms) reached (attempt=$attemptId) — finalizing speech")
+            logger.w(TAG, "Max capture watchdog (${maxCaptureMs}ms) reached (attempt=$attemptId) — finalizing speech")
             finishListening()
         }
         maxCaptureRunnable = r
-        HandlerCompat.postDelayed(mainHandler, r, sessionToken, MAX_CAPTURE_MS)
+        HandlerCompat.postDelayed(mainHandler, r, sessionToken, maxCaptureMs)
     }
 
     private fun armNoSpeechTimer(attemptId: Long) {
         cancelNoSpeechTimer()
+        val timeoutMs = if (lastDictationMode) DICTATION_NO_SPEECH_TIMEOUT_MS else NO_SPEECH_TIMEOUT_MS
         val r = Runnable {
             if (attemptId != activeAttemptId) return@Runnable
             if (activeAttemptSpeechStarted || activeAttemptLastPartial.isNotBlank()) return@Runnable
-            logger.d(TAG, "No speech detected within ${NO_SPEECH_TIMEOUT_MS}ms (attempt=$attemptId) — ending listen cleanly")
+            logger.d(TAG, "No speech detected within ${timeoutMs}ms (attempt=$attemptId, dictation=$lastDictationMode) — ending listen cleanly")
             activeAttemptId++
             cancelSessionCallbacks()
             unmuteBeep()
             _audioLevel.value = 0f
             runCatching { speechRecognizer?.cancel() }
-            if (continuousListening && shouldAutoRestart && consecutiveSilentRestarts < maxSilentRestarts) {
+            if (continuousListening && shouldAutoRestart && !lastDictationMode && consecutiveSilentRestarts < maxSilentRestarts) {
                 consecutiveSilentRestarts++
                 val backoffMs = 350L * consecutiveSilentRestarts.coerceAtMost(6)
                 postSessionDelayed(backoffMs) {
@@ -219,23 +229,24 @@ class SpeechRecognizerManager @Inject constructor(
             }
         }
         noSpeechRunnable = r
-        HandlerCompat.postDelayed(mainHandler, r, sessionToken, NO_SPEECH_TIMEOUT_MS)
+        HandlerCompat.postDelayed(mainHandler, r, sessionToken, timeoutMs)
     }
 
     private fun bumpSilenceTailTimer(attemptId: Long) {
         silenceTailRunnable?.let { mainHandler.removeCallbacks(it) }
         silenceTailRunnable = null
         if (activeAttemptFinishing || activeAttemptLastPartial.isBlank()) return
+        val tailFinishMs = if (lastDictationMode) DICTATION_SILENCE_TAIL_FINISH_MS else SILENCE_TAIL_FINISH_MS
         val r = Runnable {
             if (attemptId != activeAttemptId || activeAttemptFinishing) return@Runnable
             val quietForMs = SystemClock.elapsedRealtime() - activeAttemptLastVoiceAtMs
-            if (quietForMs >= SILENCE_TAIL_FINISH_MS - 100L && activeAttemptLastPartial.isNotBlank()) {
+            if (quietForMs >= tailFinishMs - 100L && activeAttemptLastPartial.isNotBlank()) {
                 logger.d(TAG, "Silence tail (${quietForMs}ms) after partial — finalizing speech")
                 finishListening()
             }
         }
         silenceTailRunnable = r
-        HandlerCompat.postDelayed(mainHandler, r, sessionToken, SILENCE_TAIL_FINISH_MS)
+        HandlerCompat.postDelayed(mainHandler, r, sessionToken, tailFinishMs)
     }
 
     private fun createAttemptListener(attemptId: Long): RecognitionListener = object : RecognitionListener {
@@ -495,27 +506,33 @@ class SpeechRecognizerManager @Inject constructor(
         override fun onEvent(eventType: Int, params: Bundle?) {}
     }
 
-    override fun startListening() {
-        logger.d(TAG, "startListening() called")
-        beginSession(silent = false, bargeIn = false, resetSilentCounter = true)
+    override fun startListening(dictationMode: Boolean) {
+        logger.d(TAG, "startListening(dictationMode=$dictationMode) called")
+        beginSession(silent = false, bargeIn = false, resetSilentCounter = true, dictationMode = dictationMode)
     }
 
-    override fun startListeningSilent() {
-        logger.d(TAG, "startListeningSilent() called")
-        beginSession(silent = true, bargeIn = false, resetSilentCounter = false)
+    override fun startListeningSilent(dictationMode: Boolean) {
+        logger.d(TAG, "startListeningSilent(dictationMode=$dictationMode) called")
+        beginSession(silent = true, bargeIn = false, resetSilentCounter = false, dictationMode = dictationMode)
     }
 
     override fun startListeningForBargeIn() {
         logger.d(TAG, "startListeningForBargeIn() called")
-        beginSession(silent = false, bargeIn = true, resetSilentCounter = false)
+        beginSession(silent = false, bargeIn = true, resetSilentCounter = false, dictationMode = false)
     }
 
-    private fun beginSession(silent: Boolean, bargeIn: Boolean, resetSilentCounter: Boolean) {
+    private fun beginSession(
+        silent: Boolean,
+        bargeIn: Boolean,
+        resetSilentCounter: Boolean,
+        dictationMode: Boolean
+    ) {
         retryCount = 0
         if (resetSilentCounter) consecutiveSilentRestarts = 0
         shouldAutoRestart = true
         lastWasSilent = silent
         lastWasBargeIn = bargeIn
+        lastDictationMode = dictationMode
 
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             logger.e(TAG, "Speech recognition not available")
@@ -624,8 +641,14 @@ class SpeechRecognizerManager @Inject constructor(
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_100L)
+            if (lastDictationMode) {
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2_500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3_500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3_000L)
+            } else {
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_100L)
+            }
             // On Android 14+ (API 34+), enable automatic multi-language detection & switching
             // so users can speak any supported language naturally without manual locale switching.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -783,6 +806,7 @@ class SpeechRecognizerManager @Inject constructor(
 
     override fun stopListening() {
         shouldAutoRestart = false
+        lastDictationMode = false
         _audioLevel.value = 0f
         runOnMain {
             activeAttemptId++

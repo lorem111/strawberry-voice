@@ -59,12 +59,16 @@ class ActivationTelemetry @Inject constructor(
         private const val TAG = "ActivationTelemetry"
 
         const val EVENT_APP_FIRST_OPEN = "app_first_open"
+        const val EVENT_APP_OPEN_RETURNING = "app_open_returning"
         const val EVENT_GUEST_PROVISION_RESULT = "guest_provision_result"
         const val EVENT_MIC_PERMISSION_RESULT = "mic_permission_result"
         const val EVENT_FIRST_TURN_COMPLETED = "first_turn_completed"
         const val EVENT_DEVICE_ACTION_COMPLETED = "device_action_completed"
         const val EVENT_SESSION_RETURNED = "session_returned"
         const val EVENT_SHORTCUT_SETUP_COMPLETED = "shortcut_setup_completed"
+        const val EVENT_VOICE_NOTE_SAVED = "voice_note_saved"
+        const val EVENT_WIDGET_PINNED = "widget_pinned"
+        const val EVENT_CAR_BT_NOTIFICATION_TAPPED = "car_bt_notification_tapped"
         const val EVENT_GOOGLE_SIGN_IN_COMPLETED = "google_sign_in_completed"
         const val EVENT_PAYWALL_VIEWED = "paywall_viewed"
         const val EVENT_PURCHASE_STARTED = "purchase_started"
@@ -155,6 +159,36 @@ class ActivationTelemetry @Inject constructor(
             is VoiceAction.OpenApp -> "open_app"
         }
         track(EVENT_DEVICE_ACTION_COMPLETED, mapOf("action_type" to actionType))
+    }
+
+    fun trackAppOpenReturningIfNeeded() {
+        appScope.launch(Dispatchers.IO) {
+            try {
+                if (settingsDataStore.markReturningOpenIfNeeded()) {
+                    sendEventInternal(event = EVENT_APP_OPEN_RETURNING)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun trackVoiceNoteSaved(durationMs: Long) {
+        val bucket = when {
+            durationMs < 15_000L -> "short"
+            durationMs < 60_000L -> "medium"
+            else -> "long"
+        }
+        track(EVENT_VOICE_NOTE_SAVED, mapOf("duration_bucket" to bucket))
+    }
+
+    fun trackWidgetPinned(entryPoint: String) {
+        track(EVENT_WIDGET_PINNED, mapOf("entry_point" to entryPoint))
+    }
+
+    fun trackCarBtNotificationTapped(action: String) {
+        track(EVENT_CAR_BT_NOTIFICATION_TAPPED, mapOf("action" to action))
     }
 
     fun trackSessionReturnedIfNeeded() {

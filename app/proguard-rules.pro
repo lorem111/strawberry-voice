@@ -42,6 +42,7 @@
 
 # Room entities & DAOs
 -keep class com.lorem.strawberry.chat.** { *; }
+-keep class com.lorem.strawberry.notes.** { *; }
 
 # Google Play Billing, Play Review, Play Install Referrer, Google Sign-In & SafeParcelable
 -keep class com.android.billingclient.api.** { *; }
@@ -65,4 +66,5 @@
 # Keep Android service/receiver/provider entry points referenced in AndroidManifest.xml
 -keep class com.lorem.strawberry.assistant.** { *; }
 -keep class com.lorem.strawberry.widget.** { *; }
+-keep class com.lorem.strawberry.audio.CarBluetoothReceiver { *; }
 -keep class com.lorem.strawberry.conversation.ConversationService { *; }

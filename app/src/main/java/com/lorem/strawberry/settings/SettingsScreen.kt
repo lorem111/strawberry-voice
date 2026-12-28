@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Policy
+import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -41,6 +42,7 @@ import com.lorem.strawberry.BuildConfig
 import com.lorem.strawberry.auth.SecureStorage
 import com.lorem.strawberry.billing.ProEntitlementCopy
 import com.lorem.strawberry.tts.availableCartesiaVoices
+import com.lorem.strawberry.widget.WidgetPinHelper
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -83,11 +85,14 @@ fun SettingsScreen(
     onUpdateSpeechRate: (Float) -> Unit,
     onPreviewVoice: (String?) -> Unit,
     onStopPreview: () -> Unit = {},
+    onUpdateVoiceFollowUpLoop: (Boolean) -> Unit = {},
     onUpdateContinuousListening: (Boolean) -> Unit,
     onUpdateCarMode: (Boolean) -> Unit,
+    onUpdateCarBluetoothPrompt: (Boolean) -> Unit = {},
     onUpdateGeminiSearch: (Boolean) -> Unit,
     onUpdateBargeIn: (Boolean) -> Unit,
     onUpdateSpeakTypedReplies: (Boolean) -> Unit = {},
+    onPinHomeScreenWidget: () -> Unit = {},
     onNavigateToDebugLog: () -> Unit,
     onOpenDefaultAssistantSetup: () -> Unit = {},
     onDeleteAccount: suspend () -> Result<Unit> = { Result.failure(Exception("Unavailable")) },
@@ -158,6 +163,57 @@ fun SettingsScreen(
             }
         }
         onUpdateCarMode(true)
+    }
+
+    val carBtPromptPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val allGranted = results.values.all { it }
+        if (allGranted) {
+            onUpdateCarBluetoothPrompt(true)
+        } else {
+            scope.launch {
+                val res = snackbarHostState.showSnackbar(
+                    message = "Bluetooth & notification permissions are needed for Car Bluetooth prompts",
+                    actionLabel = "Settings",
+                    duration = SnackbarDuration.Short
+                )
+                if (res == SnackbarResult.ActionPerformed) {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", context.packageName, null)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun toggleCarBluetoothPrompt(enabled: Boolean) {
+        if (!enabled) {
+            onUpdateCarBluetoothPrompt(false)
+            return
+        }
+        val missing = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            missing += Manifest.permission.BLUETOOTH_CONNECT
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            missing += Manifest.permission.POST_NOTIFICATIONS
+        }
+        if (missing.isNotEmpty()) {
+            carBtPromptPermissionLauncher.launch(missing.toTypedArray())
+            return
+        }
+        onUpdateCarBluetoothPrompt(true)
     }
 
     val transparentItemColors = ListItemDefaults.colors(containerColor = Color.Transparent)
@@ -292,6 +348,28 @@ fun SettingsScreen(
                 }
             }
 
+            // Shortcuts Section (near top for 1-tap Home Screen widget pinning)
+            SectionHeader("Shortcuts")
+            SettingsGroupCard {
+                ListItem(
+                    colors = transparentItemColors,
+                    headlineContent = { Text("Pin Home Screen Widget") },
+                    supportingContent = { Text("1-tap Ask Strawberry & Voice Note from your Home screen") },
+                    leadingContent = {
+                        Icon(
+                            Icons.Default.Widgets,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    },
+                    modifier = Modifier.clickable {
+                        WidgetPinHelper.requestPinWidget(context) {
+                            onPinHomeScreenWidget()
+                        }
+                    }
+                )
+            }
+
             // Voice Section
             SectionHeader("Voice")
             SettingsGroupCard {
@@ -392,6 +470,18 @@ fun SettingsScreen(
             SettingsGroupCard {
                 ListItem(
                     colors = transparentItemColors,
+                    headlineContent = { Text("Hands-free follow-up") },
+                    supportingContent = { Text("Keep listening briefly after Strawberry replies to voice") },
+                    trailingContent = {
+                        Switch(
+                            checked = settings.voiceFollowUpLoop,
+                            onCheckedChange = { onUpdateVoiceFollowUpLoop(it) }
+                        )
+                    }
+                )
+                GroupDivider()
+                ListItem(
+                    colors = transparentItemColors,
                     headlineContent = { Text("Continuous Listening") },
                     supportingContent = { Text("Keep listening after silence (for long sessions)") },
                     trailingContent = {
@@ -422,6 +512,18 @@ fun SettingsScreen(
                         Switch(
                             checked = settings.carMode,
                             onCheckedChange = { toggleCarMode(it) }
+                        )
+                    }
+                )
+                GroupDivider()
+                ListItem(
+                    colors = transparentItemColors,
+                    headlineContent = { Text("Car Bluetooth prompt") },
+                    supportingContent = { Text("Quiet Talk & Voice Note notification when car Bluetooth connects") },
+                    trailingContent = {
+                        Switch(
+                            checked = settings.carBluetoothPrompt,
+                            onCheckedChange = { toggleCarBluetoothPrompt(it) }
                         )
                     }
                 )

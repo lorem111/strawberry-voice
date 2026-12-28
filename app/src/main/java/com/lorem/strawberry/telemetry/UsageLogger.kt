@@ -95,6 +95,9 @@ object UsageLogger {
         }
     }
 
+    /**
+     * Log TTS usage; for streaming engines like Cartesia, [durationMs] is first-chunk TTFB (ms).
+     */
     fun logTtsUsage(
         engine: String,
         durationMs: Long,

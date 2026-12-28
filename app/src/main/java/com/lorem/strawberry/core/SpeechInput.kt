@@ -22,10 +22,14 @@ interface SpeechInput {
     /** Auto-restart listening after silence/no-match. */
     var continuousListening: Boolean
 
-    fun startListening()
+    /** True while the active capture session is running in patient dictation mode (Voice Notes). */
+    val isDictationMode: Boolean
+        get() = false
 
-    /** Start listening without the system beep (auto-restarts after TTS). */
-    fun startListeningSilent()
+    fun startListening(dictationMode: Boolean = false)
+
+    /** Start listening without the system beep (auto-restarts after TTS or dictation segment). */
+    fun startListeningSilent(dictationMode: Boolean = false)
 
     /** Start listening without muting media playback (used for barge-in while TTS is speaking). */
     fun startListeningForBargeIn() = startListeningSilent()
