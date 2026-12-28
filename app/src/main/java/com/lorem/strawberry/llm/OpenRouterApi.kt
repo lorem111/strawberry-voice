@@ -162,13 +162,17 @@ class OpenRouterApi(
     /** When true, route through OpenRouter's web-search plugin (":online" = default Exa search). */
     var webSearch: Boolean = false
 
-    private fun buildRequest(messages: List<OrRequestMessage>, stream: Boolean): ChatRequest {
+    private fun buildRequest(
+        messages: List<OrRequestMessage>,
+        stream: Boolean,
+        effectiveWebSearch: Boolean = webSearch
+    ): ChatRequest {
         val isFree = LlmModelId.isFreeModel(model)
         val useFallbackList = model == LlmModelId.GUEST_FREE
         val effectiveModel = when {
             useFallbackList -> null
             // Never append ":online" to ":free" models (OpenRouter rejects ":free:online")
-            webSearch && !isFree -> "$model:online"
+            effectiveWebSearch && !isFree -> "$model:online"
             else -> model
         }
         val reasoning = if (isFree) {
@@ -198,7 +202,15 @@ class OpenRouterApi(
         history: List<ChatTurn>,
         systemPrompt: String?,
         onDelta: ((String) -> Unit)?
+    ): Result<LlmReply> = chat(history, systemPrompt, useWebSearch = null, onDelta = onDelta)
+
+    override suspend fun chat(
+        history: List<ChatTurn>,
+        systemPrompt: String?,
+        useWebSearch: Boolean?,
+        onDelta: ((String) -> Unit)?
     ): Result<LlmReply> {
+        val effectiveWebSearch = webSearch && (useWebSearch ?: true)
         val messages = withContext(Dispatchers.IO) {
             buildList {
                 if (systemPrompt != null) {
@@ -208,19 +220,22 @@ class OpenRouterApi(
             }
         }
         return if (onDelta != null) {
-            chatStreaming(messages, onDelta)
+            chatStreaming(messages, effectiveWebSearch, onDelta)
         } else {
-            chatBlocking(messages)
+            chatBlocking(messages, effectiveWebSearch)
         }
     }
 
-    private suspend fun chatBlocking(messages: List<OrRequestMessage>): Result<LlmReply> {
+    private suspend fun chatBlocking(
+        messages: List<OrRequestMessage>,
+        effectiveWebSearch: Boolean
+    ): Result<LlmReply> {
         val startTime = System.currentTimeMillis()
 
         return try {
             val httpResponse = client.post(API_URL) {
                 applyHeaders()
-                setBody(buildRequest(messages = messages, stream = false))
+                setBody(buildRequest(messages = messages, stream = false, effectiveWebSearch = effectiveWebSearch))
             }
             if (httpResponse.status.value != 200) {
                 val errorBody = httpResponse.bodyAsText()
@@ -281,6 +296,7 @@ class OpenRouterApi(
 
     private suspend fun chatStreaming(
         messages: List<OrRequestMessage>,
+        effectiveWebSearch: Boolean,
         onDelta: (String) -> Unit
     ): Result<LlmReply> {
         val maxAttempts = 2
@@ -304,7 +320,7 @@ class OpenRouterApi(
                     timeout {
                         requestTimeoutMillis = HttpTimeout.INFINITE_TIMEOUT_MS
                     }
-                    setBody(buildRequest(messages = messages, stream = true))
+                    setBody(buildRequest(messages = messages, stream = true, effectiveWebSearch = effectiveWebSearch))
                 }.execute { response ->
                     if (response.status.value != 200) {
                         val errorBody = response.bodyAsText()
@@ -345,7 +361,7 @@ class OpenRouterApi(
                                     val ttftMs = (System.nanoTime() - startNanos) / 1_000_000L
                                     logger.d(
                                         TAG,
-                                        "OpenRouter stream TTFT=${ttftMs}ms (model=${usedModel ?: model}, webSearch=$webSearch)"
+                                        "OpenRouter stream TTFT=${ttftMs}ms (model=${usedModel ?: model}, webSearch=$effectiveWebSearch)"
                                     )
                                 }
                                 fullText.append(delta)

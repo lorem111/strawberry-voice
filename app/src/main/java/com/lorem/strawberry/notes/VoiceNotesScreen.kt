@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -71,6 +72,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -88,6 +90,9 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -98,6 +103,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.lorem.strawberry.chat.VoiceNoteEntity
 import com.lorem.strawberry.settings.OledPillTopBar
 import com.lorem.strawberry.ui.components.MarkdownText
@@ -118,9 +125,20 @@ fun VoiceNotesScreen(
     val audioLevel by viewModel.audioLevel.collectAsState()
     val context = LocalContext.current
     val activity = context as? Activity
+    val lifecycleOwner = LocalLifecycleOwner.current
     val haptics = LocalHapticFeedback.current
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                viewModel.pauseRecording()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var didAutoStart by rememberSaveable { mutableStateOf(false) }
@@ -188,7 +206,7 @@ fun VoiceNotesScreen(
         uiState.selectedNoteId?.let { id -> notes.firstOrNull { it.id == id } }
     }
 
-    val showRecordingPane = uiState.isRecording || uiState.committedTranscript.isNotBlank()
+    val showRecordingPane = uiState.hasActiveDraft
 
     BackHandler(enabled = showRecordingPane || selectedNote != null) {
         when {
@@ -217,12 +235,13 @@ fun VoiceNotesScreen(
             )
         },
         floatingActionButton = {
-            if (!showRecordingPane && selectedNote == null) {
+            if (!showRecordingPane && selectedNote == null && notes.isNotEmpty()) {
                 ExtendedFloatingActionButton(
                     onClick = {
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         requestRecord()
                     },
+                    modifier = Modifier.semantics { contentDescription = "Record voice note" },
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
                     shape = RoundedCornerShape(999.dp),
@@ -282,6 +301,7 @@ fun VoiceNotesScreen(
                         elapsedMs = uiState.recordingElapsedMs,
                         transcript = uiState.liveTranscript,
                         audioLevel = audioLevel,
+                        onTranscriptEdit = { viewModel.updateDraftTranscript(it) },
                         onSave = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             viewModel.saveRecording()
@@ -292,7 +312,11 @@ fun VoiceNotesScreen(
                         },
                         onResume = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.resumeRecordingDraft()
+                            requestRecordOrResume(
+                                hasMic = hasMicPermission(),
+                                onResume = { viewModel.resumeRecordingDraft() },
+                                onRequestMic = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+                            )
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -330,6 +354,10 @@ fun VoiceNotesScreen(
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             requestRecord()
                         },
+                        onStartTypedNote = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            viewModel.startTypedDraft()
+                        },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -338,12 +366,21 @@ fun VoiceNotesScreen(
     }
 }
 
+private fun requestRecordOrResume(
+    hasMic: Boolean,
+    onResume: () -> Unit,
+    onRequestMic: () -> Unit
+) {
+    if (hasMic) onResume() else onRequestMic()
+}
+
 @Composable
 private fun RecordingBrainDumpPane(
     isRecording: Boolean,
     elapsedMs: Long,
     transcript: String,
     audioLevel: Float,
+    onTranscriptEdit: (String) -> Unit,
     onSave: () -> Unit,
     onCancel: () -> Unit,
     onResume: () -> Unit,
@@ -442,7 +479,31 @@ private fun RecordingBrainDumpPane(
                     .verticalScroll(scrollState)
                     .padding(18.dp)
             ) {
-                if (transcript.isBlank()) {
+                if (!isRecording) {
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        if (transcript.isBlank()) {
+                            Text(
+                                text = "Paused — tap Resume to keep speaking, or type your note here…",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                lineHeight = 24.sp
+                            )
+                        }
+                        BasicTextField(
+                            value = transcript,
+                            onValueChange = onTranscriptEdit,
+                            textStyle = TextStyle(
+                                color = MaterialTheme.colorScheme.onBackground,
+                                fontSize = 16.sp,
+                                lineHeight = 25.sp
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 180.dp)
+                        )
+                    }
+                } else if (transcript.isBlank()) {
                     Text(
                         text = "Start speaking freely…\n\nRamble through ideas, reminders, or to-dos. Saved instantly on your device — no AI call unless you ask.",
                         style = MaterialTheme.typography.bodyLarge,
@@ -521,6 +582,7 @@ private fun VoiceNotesListPane(
     onSearchChange: (String) -> Unit,
     onSelectNote: (VoiceNoteEntity) -> Unit,
     onStartRecording: () -> Unit,
+    onStartTypedNote: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val filtered = remember(notes, searchQuery) {
@@ -645,6 +707,14 @@ private fun VoiceNotesListPane(
                         Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Start recording", fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    TextButton(onClick = onStartTypedNote) {
+                        Text(
+                            text = "Or type a quick note",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }

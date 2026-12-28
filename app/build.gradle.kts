@@ -28,7 +28,7 @@ android {
         applicationId = "com.lorem.strawberry"
         minSdk = 26
         targetSdk = 36
-        versionCode = 31
+        versionCode = 32
         versionName = "2.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -95,6 +95,10 @@ android {
                 output.outputFileName = "${appName}-${versionName}-${buildType}.apk"
             }
     }
+}
+
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 dependencies {

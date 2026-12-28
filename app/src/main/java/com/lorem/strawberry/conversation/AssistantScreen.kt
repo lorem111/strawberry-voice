@@ -28,6 +28,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
@@ -62,6 +64,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -74,6 +82,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -157,13 +166,34 @@ fun AssistantScreen(
 
     var hasPermission by remember { mutableStateOf(checkMicPermission()) }
     var hasPinnedWidget by remember { mutableStateOf(WidgetPinHelper.hasPinnedWidgets(context)) }
+    var awaitingWidgetPinResult by rememberSaveable { mutableStateOf(false) }
 
     // Re-check mic permission and widget pin state whenever the user returns
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasPermission = checkMicPermission()
-                hasPinnedWidget = WidgetPinHelper.hasPinnedWidgets(context)
+                val pinnedNow = WidgetPinHelper.hasPinnedWidgets(context)
+                hasPinnedWidget = pinnedNow
+                if (awaitingWidgetPinResult) {
+                    awaitingWidgetPinResult = false
+                    if (pinnedNow) {
+                        viewModel.onHabitPromptWidgetPinned()
+                        scope.launch {
+                            snackbarHostState.showSnackbar(
+                                message = "Strawberry widget added to your Home screen",
+                                duration = SnackbarDuration.Short
+                            )
+                        }
+                    } else {
+                        scope.launch {
+                            snackbarHostState.showSnackbar(
+                                message = "To pin anytime: long-press Home screen → Widgets → Strawberry",
+                                duration = SnackbarDuration.Short
+                            )
+                        }
+                    }
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -636,10 +666,10 @@ fun AssistantScreen(
                     HabitPromptCard(
                         onPinWidget = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            val requested = WidgetPinHelper.requestPinWidget(context) {
-                                viewModel.onHabitPromptWidgetPinned()
-                            }
-                            if (!requested) {
+                            val requested = WidgetPinHelper.requestPinWidget(context)
+                            if (requested) {
+                                awaitingWidgetPinResult = true
+                            } else {
                                 viewModel.onHabitPromptDismissed()
                             }
                         },
@@ -1278,6 +1308,13 @@ private fun ComposerPillBar(
                     }
                 }
 
+                val canSend = importingImageCount == 0 && (text.isNotBlank() || pendingImagePaths.isNotEmpty())
+                val submitCurrentInput = {
+                    if (!isThinking && canSend && onSendMessage(text)) {
+                        onTextChange("")
+                    }
+                }
+
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -1300,6 +1337,10 @@ private fun ComposerPillBar(
                             onTextChange(next)
                         },
                         maxLines = 4,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(
+                            onSend = { submitCurrentInput() }
+                        ),
                         textStyle = TextStyle(
                             color = MaterialTheme.colorScheme.onSurface,
                             fontSize = 16.sp,
@@ -1308,6 +1349,15 @@ private fun ComposerPillBar(
                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .onPreviewKeyEvent { keyEvent ->
+                                val isEnter = keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter
+                                if (isEnter && !keyEvent.isShiftPressed && keyEvent.type == KeyEventType.KeyDown) {
+                                    submitCurrentInput()
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
                             .onFocusChanged { state ->
                                 if (state.isFocused && isListening) {
                                     onStopListening()
@@ -1316,7 +1366,6 @@ private fun ComposerPillBar(
                     )
                 }
 
-                val canSend = importingImageCount == 0 && (text.isNotBlank() || pendingImagePaths.isNotEmpty())
                 when {
                     isThinking -> {
                         FilledIconButton(
@@ -1568,7 +1617,7 @@ fun MessagesList(
                 modifier = Modifier.fillMaxSize(),
                 state = listState,
                 reverseLayout = true,
-                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 20.dp),
+                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.Bottom)
             ) {
                 itemsIndexed(
@@ -1588,14 +1637,14 @@ fun MessagesList(
                 }
             }
 
-            // Subtle Claude/ChatGPT jump-to-bottom pill when scrolled up
+            // Subtle Claude/ChatGPT jump-to-bottom pill when scrolled up (corner-aligned to avoid text overlap)
             androidx.compose.animation.AnimatedVisibility(
                 visible = !isNearBottom,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 12.dp)
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = 12.dp)
             ) {
                 Surface(
                     onClick = { scope.launch { listState.animateScrollToItem(0) } },

@@ -21,6 +21,7 @@ import com.lorem.strawberry.core.SpeechState
 import com.lorem.strawberry.core.TtsEngine
 import com.lorem.strawberry.core.TtsState
 import com.lorem.strawberry.memory.MemoryRepository
+import com.lorem.strawberry.llm.WebSearchRouter
 import com.lorem.strawberry.memory.MemoryStore
 import com.lorem.strawberry.settings.AppSettings
 import kotlinx.coroutines.CancellationException
@@ -991,7 +992,8 @@ class ConversationOrchestrator(
                 val llmStartNanos = System.nanoTime()
                 var loggedTtft = false
 
-                val result = llm.chat(requestHistory, buildEffectiveSystemPrompt()) { delta ->
+                val useWebSearch = WebSearchRouter.shouldUseWebSearch(text, userSettingEnabled = true)
+                val result = llm.chat(requestHistory, buildEffectiveSystemPrompt(), useWebSearch = useWebSearch) { delta ->
                     if (gen != turnGeneration) return@chat
                     if (!loggedTtft && delta.isNotEmpty()) {
                         loggedTtft = true

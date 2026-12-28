@@ -35,5 +35,16 @@ interface LlmClient {
         onDelta: ((String) -> Unit)? = null
     ): Result<LlmReply>
 
+    /**
+     * Variant allowing per-turn web-search control without mutating shared client state.
+     * Defaults to delegating to [chat] for backends without per-turn web-search routing.
+     */
+    suspend fun chat(
+        history: List<ChatTurn>,
+        systemPrompt: String?,
+        useWebSearch: Boolean?,
+        onDelta: ((String) -> Unit)? = null
+    ): Result<LlmReply> = chat(history, systemPrompt, onDelta)
+
     fun close()
 }

@@ -153,7 +153,7 @@ interface VoiceNoteDao {
 @Database(
     entities = [ChatEntity::class, ChatMessageEntity::class, VoiceNoteEntity::class],
     version = 3,
-    exportSchema = false
+    exportSchema = true
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun chatDao(): ChatDao
